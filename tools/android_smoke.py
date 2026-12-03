@@ -2,6 +2,7 @@
 
 import re
 import shlex
+import socket
 import subprocess
 import sys
 import time
@@ -70,6 +71,32 @@ def fetch_fixture(port):
     assert response.endswith(BODY.decode()), response[:200]
 
 
+def fetch_through_relay(fixture_port):
+    uid = re.search(r"uid:(\d+)", adb("shell", "cmd", "package", "list", "packages", "-U", PACKAGE))
+    assert uid is not None, "Application UID unavailable"
+    listeners = [
+        int(row[1].split(":")[1], 16)
+        for line in adb("shell", "cat", "/proc/net/tcp").splitlines()[1:]
+        if (row := line.split())[1].startswith("0100007F:") and row[3] == "0A"
+        and row[7] == uid.group(1)
+    ]
+    assert len(listeners) == 1, listeners
+    forwarded = adb("forward", "tcp:0", f"tcp:{listeners[0]}")
+    try:
+        with socket.create_connection(("127.0.0.1", int(forwarded)), timeout=5) as relay:
+            with relay.makefile("rb") as incoming:
+                relay.sendall(bytes((5, 1, 0)))
+                assert incoming.read(2) == bytes((5, 0)), "Relay rejected SOCKS5 authentication"
+                relay.sendall(bytes((5, 1, 0, 1, 10, 0, 2, 2)) + fixture_port.to_bytes(2, "big"))
+                reply = incoming.read(10)
+                assert reply[:4] == bytes((5, 0, 0, 1)), f"SOCKS5 CONNECT reply {reply.hex()}"
+                relay.sendall(b"GET / HTTP/1.0\r\n\r\n")
+                assert incoming.read().endswith(BODY), "Relay returned an incomplete HTTP response"
+        print("TCP forwarding through the relay confirmed", flush=True)
+    finally:
+        adb("forward", "--remove", f"tcp:{forwarded}")
+
+
 def tun_bytes():
     counters = adb("shell", "ip", "-s", "link", "show", "tun0")
     matches = re.findall(r"(?:RX|TX):[^\n]*\n\s+(\d+)", counters)
@@ -93,13 +120,17 @@ def smoke(apk, port):
         wait_for("VPN активен", allow_system_dialogs=True)
         tun = adb("shell", "ip", "addr", "show", "tun0")
         assert "198.18.0.1" in tun and "fd00:fc::1" in tun, tun
-        before = tun_bytes()
-        fetch_fixture(port)
-        after = tun_bytes()
-        assert after[0] - before[0] >= len(BODY) and after[1] > before[1], (before, after)
         if attempt == 0:
             wait_for("Проверить")
             print("Probe results:", visible(screen()), flush=True)
+            fetch_through_relay(port)
+        before = tun_bytes()
+        try:
+            fetch_fixture(port)
+        finally:
+            after = tun_bytes()
+            print(f"TUN traffic before {before}, after {after}", flush=True)
+        assert after[0] - before[0] >= len(BODY) and after[1] > before[1], (before, after)
         tap(wait_for("Отключить"))
         wait_for("Отключено")
         for _ in range(10):
