@@ -9,7 +9,13 @@ import java.net.InetAddress
 internal class SocksReplyException(val code: Int) : IOException("SOCKS5 reply $code")
 
 internal object LocalSocks {
-    fun connect(input: InputStream, output: OutputStream, address: InetAddress, port: Int) {
+    fun connect(
+        input: InputStream,
+        output: OutputStream,
+        address: InetAddress,
+        port: Int,
+        onConnectRequest: () -> Unit = {}
+    ) {
         val reply = DataInputStream(input)
         output.write(byteArrayOf(5, 1, 0))
         output.flush()
@@ -17,6 +23,7 @@ internal object LocalSocks {
             throw IOException("SOCKS5 authentication method")
         }
 
+        onConnectRequest()
         val destination = address.address
         val type: Byte = if (destination.size == 4) 1 else 4
         output.write(

@@ -114,7 +114,11 @@ class FreeConnectService : VpnService() {
         Runtime.record("Подключение · ${network.kind.title}")
         val selected = profiles.selected(network.kind)
         val options = if (selected == null) {
-            StrategyOrder.candidates(profiles.lastSuccessful(network.kind), profiles.imported())
+            StrategyOrder.candidates(
+                profiles.lastSuccessful(network.kind),
+                profiles.imported(),
+                profiles.lastPartiallySuccessful(network.kind)
+            )
         } else {
             listOfNotNull(if (selected == AndroidPreset.IMPORTED) profiles.imported() else Strategy(selected))
         }
@@ -124,10 +128,18 @@ class FreeConnectService : VpnService() {
         var score = 0
         var relay: Relay? = null
         var tunnel: Tunnel? = null
+        val attempts = linkedMapOf<Strategy, Map<ServiceTarget, ProbeResult>>()
 
         try {
-            for (strategy in options) {
+            for (index in 0..options.size) {
                 if (token != generation.get()) return
+                val repeated = index == options.size
+                val strategy = if (repeated) {
+                    if (best != null || selected != null) break
+                    StrategyOrder.retryCandidate(attempts) ?: break
+                } else {
+                    options[index]
+                }
                 publish(token, starting.copy(strategy = strategy, checking = selected == null))
                 try {
                     relay = newRelay(token, strategy)
@@ -140,14 +152,17 @@ class FreeConnectService : VpnService() {
                     break
                 }
                 val measured = NetworkProbes.all(connection, relay.port)
+                if (token != generation.get()) return
                 val count = measured.values.count { it is ProbeResult.Reachable }
-                Runtime.record("${strategy.title} · ${NetworkProbes.summary(measured)}")
-                if (count > score || results.isEmpty()) results = measured
+                val label = if (repeated) "Повтор · ${strategy.title}" else strategy.title
+                Runtime.record("$label · ${NetworkProbes.summary(measured)}")
+                if (!repeated) attempts[strategy] = measured
+                if (count > score || results.isEmpty() || repeated) results = measured
                 if (count > score) {
                     best = strategy
                     score = count
                 }
-                if (count == ServiceTarget.entries.size) break
+                if (count == ServiceTarget.entries.size || repeated && count > 0) break
                 relay.close()
                 relay = null
             }
@@ -193,7 +208,7 @@ class FreeConnectService : VpnService() {
             publish(token, active)
             Runtime.record("VPN активен · ${strategy.title}")
             if (selected == null) {
-                if (score == ServiceTarget.entries.size) profiles.rememberSuccess(network.kind, strategy)
+                profiles.rememberResult(network.kind, strategy, score)
             } else {
                 checkSession(token, active, session!!)
             }
@@ -252,9 +267,7 @@ class FreeConnectService : VpnService() {
         val results = NetworkProbes.all(active.connection, active.relay.port)
         if (token != generation.get()) return
         val successful = results.values.count { it is ProbeResult.Reachable }
-        if (successful == ServiceTarget.entries.size) {
-            profiles.rememberSuccess(active.network, active.strategy)
-        }
+        profiles.rememberResult(active.network, active.strategy, successful)
         Runtime.record("Через прокси · ${NetworkProbes.summary(results)}")
         publish(token, current.copy(checking = false, probes = results))
     }

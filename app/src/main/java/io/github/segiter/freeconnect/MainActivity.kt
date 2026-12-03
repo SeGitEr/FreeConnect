@@ -315,9 +315,15 @@ class MainActivity : Activity() {
             }
             is ImportResult.Reference -> {
                 Runtime.record("Импорт · правил ${result.ruleCount} · требуется перенос на Android")
-                val flags = result.options.joinToString(", ") { "--$it" }
-                "Правил в файле — ${result.ruleCount}. Для запуска требуется перенос на Android." +
-                    if (flags.isEmpty()) "" else "\n\nНеподдерживаемые параметры: $flags"
+                val windows = result.options.any { it.startsWith("wf-") }
+                val intro = if (windows) {
+                    "Прочитано правил — ${result.ruleCount}. В профиле используются параметры WinDivert для Windows."
+                } else {
+                    "Прочитано правил — ${result.ruleCount}."
+                }
+                val flags = result.options.filterNot { it.startsWith("wf-") }.joinToString(", ") { "--$it" }
+                "$intro Для запуска требуется совместимый профиль Android." +
+                    if (flags.isEmpty()) "" else "\n\nПримеры параметров, требующих переноса\n$flags"
             }
             else -> "Выбери текстовый конфиг Zapret размером до 64 КБ."
         }

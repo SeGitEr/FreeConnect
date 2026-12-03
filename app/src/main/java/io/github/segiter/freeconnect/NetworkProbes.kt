@@ -22,7 +22,8 @@ enum class ServiceTarget(val label: String, val host: String, val path: String) 
 }
 
 enum class ProbeStage(val label: String) {
-    DNS("DNS"), TCP("TCP"), PROXY("Прокси"), SOCKS("SOCKS5"), TLS("TLS"), HTTP("HTTP"), CHECK("Проверка")
+    DNS("DNS"), TCP("TCP"), PROXY("Прокси"), SOCKS("SOCKS5"),
+    UPSTREAM("TCP через прокси"), TLS("TLS"), HTTP("HTTP"), CHECK("Проверка")
 }
 
 sealed interface ProbeResult {
@@ -55,18 +56,25 @@ sealed interface ProbeResult {
 
 object NetworkProbes {
     private val tls = SSLSocketFactory.getDefault() as SSLSocketFactory
-    private const val attemptTimeout = 2400
-    private const val totalTimeout = 8
+    private const val attemptTimeout = 3200
+    private const val totalTimeout = 9L
+
+    private class Progress {
+        @Volatile
+        var stage = ProbeStage.DNS
+    }
 
     fun all(network: Network, port: Int?): Map<ServiceTarget, ProbeResult> {
         val workers = Executors.newFixedThreadPool(ServiceTarget.entries.size)
         return try {
-            val targets = ServiceTarget.entries
+            val targets = ServiceTarget.entries.associateWith { Progress() }
             val jobs = workers.invokeAll(
-                targets.map { Callable { check(it, network, port) } }, totalTimeout.toLong(), TimeUnit.SECONDS
+                targets.map { (target, progress) -> Callable { check(target, network, port, progress) } },
+                totalTimeout,
+                TimeUnit.SECONDS
             )
-            targets.zip(jobs).associate { (target, job) ->
-                target to if (job.isCancelled) ProbeResult.Failure(ProbeStage.CHECK, timeout = true)
+            targets.entries.zip(jobs).associate { (entry, job) ->
+                entry.key to if (job.isCancelled) ProbeResult.Failure(entry.value.stage, timeout = true)
                     else runCatching { job.get() }.getOrDefault(ProbeResult.Failure(ProbeStage.CHECK))
             }
         } finally {
@@ -82,7 +90,7 @@ object NetworkProbes {
         return "HTTPS $count/${ServiceTarget.entries.size} · $points"
     }
 
-    private fun check(target: ServiceTarget, network: Network, port: Int?): ProbeResult {
+    private fun check(target: ServiceTarget, network: Network, port: Int?, progress: Progress): ProbeResult {
         val addresses = try {
             network.getAllByName(target.host).toList().distinct()
         } catch (_: IOException) {
@@ -94,7 +102,7 @@ object NetworkProbes {
         var failure: ProbeResult.Failure? = null
         for (address in candidates) {
             if (Thread.currentThread().isInterrupted) break
-            val result = checkAddress(target, network, address, port)
+            val result = checkAddress(target, network, address, port, progress)
             if (result !is ProbeResult.Failure) return result
             if (failure == null || result.stage >= failure.stage) failure = result
         }
@@ -102,9 +110,9 @@ object NetworkProbes {
     }
 
     private fun checkAddress(
-        target: ServiceTarget, network: Network, address: InetAddress, port: Int?
+        target: ServiceTarget, network: Network, address: InetAddress, port: Int?, progress: Progress
     ): ProbeResult {
-        var stage = if (port == null) ProbeStage.TCP else ProbeStage.PROXY
+        progress.stage = if (port == null) ProbeStage.TCP else ProbeStage.PROXY
         return try {
             Socket(Proxy.NO_PROXY).use { socket ->
                 socket.soTimeout = attemptTimeout
@@ -113,10 +121,12 @@ object NetworkProbes {
                     socket.connect(InetSocketAddress(address, 443), attemptTimeout)
                 } else {
                     socket.connect(InetSocketAddress("127.0.0.1", port), attemptTimeout)
-                    stage = ProbeStage.SOCKS
-                    LocalSocks.connect(socket.inputStream, socket.outputStream, address, 443)
+                    progress.stage = ProbeStage.SOCKS
+                    LocalSocks.connect(socket.inputStream, socket.outputStream, address, 443) {
+                        progress.stage = ProbeStage.UPSTREAM
+                    }
                 }
-                stage = ProbeStage.TLS
+                progress.stage = ProbeStage.TLS
                 (tls.createSocket(socket, target.host, 443, true) as SSLSocket).use { secure ->
                     secure.soTimeout = attemptTimeout
                     secure.sslParameters = secure.sslParameters.apply {
@@ -124,7 +134,7 @@ object NetworkProbes {
                         serverNames = listOf(SNIHostName(target.host))
                     }
                     secure.startHandshake()
-                    stage = ProbeStage.HTTP
+                    progress.stage = ProbeStage.HTTP
                     val request = "GET ${target.path} HTTP/1.1\r\nHost: ${target.host}\r\nConnection: close\r\n\r\n"
                     secure.outputStream.write(request.toByteArray(Charsets.US_ASCII))
                     secure.outputStream.flush()
@@ -143,11 +153,11 @@ object NetworkProbes {
                 }
             }
         } catch (_: SocketTimeoutException) {
-            ProbeResult.Failure(stage, timeout = true)
+            ProbeResult.Failure(progress.stage, timeout = true)
         } catch (error: SocksReplyException) {
-            ProbeResult.Failure(stage, socksCode = error.code)
+            ProbeResult.Failure(progress.stage, socksCode = error.code)
         } catch (_: IOException) {
-            ProbeResult.Failure(stage)
+            ProbeResult.Failure(progress.stage)
         }
     }
 }

@@ -18,13 +18,23 @@ data class Strategy(val preset: AndroidPreset, val position: Int = 1) {
 }
 
 object StrategyOrder {
-    fun candidates(last: Strategy?, imported: Strategy?): List<Strategy> = listOfNotNull(
+    fun candidates(last: Strategy?, imported: Strategy?, partial: Strategy? = null): List<Strategy> = listOfNotNull(
         last?.takeIf { it.preset != AndroidPreset.IMPORTED || it == imported },
+        partial?.takeIf { it.preset != AndroidPreset.IMPORTED || it == imported },
         Strategy(AndroidPreset.ALT_TCP),
         Strategy(AndroidPreset.ALT_TLS),
         Strategy(AndroidPreset.FAKE_TLS),
         imported
     ).distinct()
+
+    fun retryCandidate(attempts: Map<Strategy, Map<ServiceTarget, ProbeResult>>): Strategy? =
+        attempts.entries
+            .filter { (_, checks) -> checks.values.any { it is ProbeResult.Failure && it.timeout } }
+            .maxByOrNull { (_, checks) ->
+                checks.values.count {
+                    it is ProbeResult.HttpError || it is ProbeResult.Failure && it.stage >= ProbeStage.TLS
+                }
+            }?.key
 }
 
 class Profiles(context: Context) {
@@ -47,17 +57,22 @@ class Profiles(context: Context) {
         preferences.edit().putString("mode_${network.name}", preset?.name).apply()
     }
 
-    fun lastSuccessful(network: NetworkKind): Strategy? {
-        val key = "last_${network.name}"
-        val preset = readPreset(key) ?: return null
-        return Strategy(preset, preferences.getInt("${key}_position", 1))
-    }
+    fun lastSuccessful(network: NetworkKind): Strategy? = readStrategy("last_${network.name}")
 
-    fun rememberSuccess(network: NetworkKind, strategy: Strategy) {
-        if (network == NetworkKind.OFFLINE) return
-        val key = "last_${network.name}"
+    fun lastPartiallySuccessful(network: NetworkKind): Strategy? = readStrategy("partial_${network.name}")
+
+    fun rememberResult(network: NetworkKind, strategy: Strategy, reachable: Int) {
+        if (network == NetworkKind.OFFLINE || reachable == 0) return
+        val prefix = if (reachable == ServiceTarget.entries.size) "last" else "partial"
+        val key = "${prefix}_${network.name}"
         preferences.edit().putString(key, strategy.preset.name)
             .putInt("${key}_position", strategy.position).apply()
+    }
+
+    private fun readStrategy(key: String): Strategy? {
+        val preset = readPreset(key) ?: return null
+        val strategy = Strategy(preset, preferences.getInt("${key}_position", 1))
+        return strategy.takeIf { preset != AndroidPreset.IMPORTED || it == imported() }
     }
 
     private fun readPreset(key: String) =

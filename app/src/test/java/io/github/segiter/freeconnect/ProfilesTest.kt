@@ -2,6 +2,7 @@ package io.github.segiter.freeconnect
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class ProfilesTest {
@@ -21,5 +22,27 @@ class ProfilesTest {
         val options = StrategyOrder.candidates(previous, current)
         assertFalse(options.contains(previous))
         assertEquals(current, options.last())
+    }
+
+    @Test
+    fun recentPartialProfileIsTriedAfterAFullSuccessAndBeforeDefaults() {
+        val best = Strategy(AndroidPreset.ALT_TLS)
+        val partial = Strategy(AndroidPreset.FAKE_TLS)
+        assertEquals(
+            listOf(best, partial, Strategy(AndroidPreset.ALT_TCP)),
+            StrategyOrder.candidates(best, null, partial)
+        )
+    }
+
+    @Test
+    fun choosesARetryThatReachedTlsAndSkipsDefiniteFailures() {
+        val tcp = Strategy(AndroidPreset.ALT_TCP)
+        val tls = Strategy(AndroidPreset.FAKE_TLS)
+        val attempts = linkedMapOf(
+            tcp to mapOf(ServiceTarget.YOUTUBE to ProbeResult.Failure(ProbeStage.UPSTREAM, timeout = true)),
+            tls to mapOf(ServiceTarget.YOUTUBE to ProbeResult.Failure(ProbeStage.TLS, timeout = true))
+        )
+        assertEquals(tls, StrategyOrder.retryCandidate(attempts))
+        assertNull(StrategyOrder.retryCandidate(mapOf(tcp to mapOf(ServiceTarget.YOUTUBE to ProbeResult.HttpError(403)))))
     }
 }
