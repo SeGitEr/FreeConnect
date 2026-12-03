@@ -1,7 +1,9 @@
 package io.github.segiter.freeconnect
 
+import android.net.Network
 import java.io.EOFException
 import java.io.IOException
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.Socket
@@ -10,7 +12,6 @@ import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SNIHostName
-import javax.net.ssl.SSLException
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
@@ -20,18 +21,33 @@ enum class ServiceTarget(val label: String, val host: String, val path: String) 
     TELEGRAM("Telegram", "web.telegram.org", "/")
 }
 
+enum class ProbeStage(val label: String) {
+    DNS("DNS"), TCP("TCP"), PROXY("Прокси"), SOCKS("SOCKS5"), TLS("TLS"), HTTP("HTTP"), CHECK("Проверка")
+}
+
 sealed interface ProbeResult {
-    sealed interface Http : ProbeResult { val code: Int }
-    data class Reachable(override val code: Int) : Http
-    data class HttpError(override val code: Int) : Http
-    data object TimedOut : ProbeResult
-    data object TlsError : ProbeResult
-    data object Unreachable : ProbeResult
+    val detail: String
+
+    data class Reachable(val code: Int) : ProbeResult {
+        override val detail get() = "HTTP $code"
+    }
+
+    data class HttpError(val code: Int) : ProbeResult {
+        override val detail get() = "HTTP $code"
+    }
+
+    data class Failure(val stage: ProbeStage, val timeout: Boolean = false, val socksCode: Int? = null) : ProbeResult {
+        override val detail get() = when {
+            timeout -> "${stage.label} · тайм-аут"
+            socksCode != null -> "${stage.label} · ошибка $socksCode"
+            else -> "${stage.label} · ошибка"
+        }
+    }
 
     companion object {
         fun fromStatusLine(line: String): ProbeResult {
             val code = Regex("""^HTTP/1\.[01] ([1-5]\d\d)(?: |$)""")
-                .find(line)?.groupValues?.get(1)?.toInt() ?: return Unreachable
+                .find(line)?.groupValues?.get(1)?.toInt() ?: return Failure(ProbeStage.HTTP)
             return if (code in 200..399) Reachable(code) else HttpError(code)
         }
     }
@@ -39,58 +55,99 @@ sealed interface ProbeResult {
 
 object NetworkProbes {
     private val tls = SSLSocketFactory.getDefault() as SSLSocketFactory
-    private const val timeout = 3200
+    private const val attemptTimeout = 2400
+    private const val totalTimeout = 8
 
-    fun all(port: Int?): Map<ServiceTarget, ProbeResult> {
+    fun all(network: Network, port: Int?): Map<ServiceTarget, ProbeResult> {
         val workers = Executors.newFixedThreadPool(ServiceTarget.entries.size)
         return try {
             val targets = ServiceTarget.entries
-            val jobs = workers.invokeAll(targets.map { Callable { check(it, port) } }, 8, TimeUnit.SECONDS)
+            val jobs = workers.invokeAll(
+                targets.map { Callable { check(it, network, port) } }, totalTimeout.toLong(), TimeUnit.SECONDS
+            )
             targets.zip(jobs).associate { (target, job) ->
-                target to if (job.isCancelled) ProbeResult.TimedOut else runCatching { job.get() }
-                    .getOrDefault(ProbeResult.Unreachable)
+                target to if (job.isCancelled) ProbeResult.Failure(ProbeStage.CHECK, timeout = true)
+                    else runCatching { job.get() }.getOrDefault(ProbeResult.Failure(ProbeStage.CHECK))
             }
         } finally {
             workers.shutdownNow()
         }
     }
 
-    private fun check(target: ServiceTarget, port: Int?): ProbeResult = try {
-        val proxy = port?.let { Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", it)) }
-        val endpoint = if (proxy == null) InetSocketAddress(target.host, 443)
-            else InetSocketAddress.createUnresolved(target.host, 443)
-        Socket(proxy ?: Proxy.NO_PROXY).use { socket ->
-            socket.soTimeout = timeout
-            socket.connect(endpoint, timeout)
-            (tls.createSocket(socket, target.host, 443, true) as SSLSocket).use { secure ->
-                secure.soTimeout = timeout
-                secure.sslParameters = secure.sslParameters.apply {
-                    endpointIdentificationAlgorithm = "HTTPS"
-                    serverNames = listOf(SNIHostName(target.host))
-                }
-                secure.startHandshake()
-                val request = "GET ${target.path} HTTP/1.1\r\nHost: ${target.host}\r\nConnection: close\r\n\r\n"
-                secure.outputStream.write(request.toByteArray(Charsets.US_ASCII))
-                secure.outputStream.flush()
-
-                val input = secure.inputStream
-                val line = buildString {
-                    repeat(256) {
-                        val character = input.read()
-                        if (character < 0) throw EOFException()
-                        if (character.toChar() == '\n') return@buildString
-                        if (character.toChar() != '\r') append(character.toChar())
-                    }
-                    throw IOException("Invalid status line")
-                }
-                ProbeResult.fromStatusLine(line)
-            }
+    fun summary(results: Map<ServiceTarget, ProbeResult>): String {
+        val count = results.values.count { it is ProbeResult.Reachable }
+        val points = results.entries.joinToString(", ") { (target, result) ->
+            "${target.label} ${result.detail}"
         }
-    } catch (_: SocketTimeoutException) {
-        ProbeResult.TimedOut
-    } catch (_: SSLException) {
-        ProbeResult.TlsError
-    } catch (_: IOException) {
-        ProbeResult.Unreachable
+        return "HTTPS $count/${ServiceTarget.entries.size} · $points"
+    }
+
+    private fun check(target: ServiceTarget, network: Network, port: Int?): ProbeResult {
+        val addresses = try {
+            network.getAllByName(target.host).toList().distinct()
+        } catch (_: IOException) {
+            return ProbeResult.Failure(ProbeStage.DNS)
+        }
+        val first = addresses.firstOrNull() ?: return ProbeResult.Failure(ProbeStage.DNS)
+        val alternateFamily = addresses.firstOrNull { it.javaClass != first.javaClass }
+        val candidates = (listOfNotNull(first, alternateFamily) + addresses).distinct().take(3)
+        var failure: ProbeResult.Failure? = null
+        for (address in candidates) {
+            if (Thread.currentThread().isInterrupted) break
+            val result = checkAddress(target, network, address, port)
+            if (result !is ProbeResult.Failure) return result
+            if (failure == null || result.stage >= failure.stage) failure = result
+        }
+        return failure ?: ProbeResult.Failure(ProbeStage.CHECK, timeout = true)
+    }
+
+    private fun checkAddress(
+        target: ServiceTarget, network: Network, address: InetAddress, port: Int?
+    ): ProbeResult {
+        var stage = if (port == null) ProbeStage.TCP else ProbeStage.PROXY
+        return try {
+            Socket(Proxy.NO_PROXY).use { socket ->
+                socket.soTimeout = attemptTimeout
+                if (port == null) {
+                    network.bindSocket(socket)
+                    socket.connect(InetSocketAddress(address, 443), attemptTimeout)
+                } else {
+                    socket.connect(InetSocketAddress("127.0.0.1", port), attemptTimeout)
+                    stage = ProbeStage.SOCKS
+                    LocalSocks.connect(socket.inputStream, socket.outputStream, address, 443)
+                }
+                stage = ProbeStage.TLS
+                (tls.createSocket(socket, target.host, 443, true) as SSLSocket).use { secure ->
+                    secure.soTimeout = attemptTimeout
+                    secure.sslParameters = secure.sslParameters.apply {
+                        endpointIdentificationAlgorithm = "HTTPS"
+                        serverNames = listOf(SNIHostName(target.host))
+                    }
+                    secure.startHandshake()
+                    stage = ProbeStage.HTTP
+                    val request = "GET ${target.path} HTTP/1.1\r\nHost: ${target.host}\r\nConnection: close\r\n\r\n"
+                    secure.outputStream.write(request.toByteArray(Charsets.US_ASCII))
+                    secure.outputStream.flush()
+
+                    val input = secure.inputStream
+                    val line = buildString {
+                        repeat(256) {
+                            val character = input.read()
+                            if (character < 0) throw EOFException()
+                            if (character.toChar() == '\n') return@buildString
+                            if (character.toChar() != '\r') append(character.toChar())
+                        }
+                        throw IOException("Invalid status line")
+                    }
+                    ProbeResult.fromStatusLine(line)
+                }
+            }
+        } catch (_: SocketTimeoutException) {
+            ProbeResult.Failure(stage, timeout = true)
+        } catch (error: SocksReplyException) {
+            ProbeResult.Failure(stage, socksCode = error.code)
+        } catch (_: IOException) {
+            ProbeResult.Failure(stage)
+        }
     }
 }

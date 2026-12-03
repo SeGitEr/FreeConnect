@@ -158,7 +158,7 @@ class MainActivity : Activity() {
         stateLabel.text = when (current.phase) {
             Phase.OFF -> "Отключено"
             Phase.STARTING -> if (current.checking) "Подбираем стратегию" else "Подключаемся"
-            Phase.ACTIVE -> "Подключено"
+            Phase.ACTIVE -> "VPN активен"
             Phase.STOPPING -> "Отключаемся"
             Phase.ERROR -> "Ошибка подключения"
         }
@@ -191,9 +191,7 @@ class MainActivity : Activity() {
             status.text = when (result) {
                 is ProbeResult.Reachable -> "Доступен · ${result.code}"
                 is ProbeResult.HttpError -> "Ответ · ${result.code}"
-                ProbeResult.TimedOut -> "Тайм-аут"
-                ProbeResult.TlsError -> "Ошибка TLS"
-                ProbeResult.Unreachable -> "Недоступен"
+                is ProbeResult.Failure -> result.detail
                 null -> if (current.checking || directBusy) "Проверяем…" else "Ожидает проверки"
             }
             status.setTextColor(when (result) {
@@ -272,14 +270,13 @@ class MainActivity : Activity() {
         directNetwork = network
         render()
         directChecks.execute {
-            val results = runCatching { NetworkProbes.all(null) }.getOrDefault(emptyMap())
+            val results = runCatching { NetworkProbes.all(network, null) }.getOrDefault(emptyMap())
             runOnUiThread {
                 if (isDestroyed) return@runOnUiThread
                 directResults = results
                 directBusy = false
                 if (Runtime.state.phase == Phase.ERROR) Runtime.publish(ConnectionState())
-                val count = results.values.count { it is ProbeResult.Reachable }
-                Runtime.record("Прямая проверка HTTPS · $count/${ServiceTarget.entries.size}")
+                if (results.isNotEmpty()) Runtime.record("Без VPN · ${NetworkProbes.summary(results)}")
                 render()
             }
         }

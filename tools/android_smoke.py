@@ -1,9 +1,11 @@
-"""Install the APK on an Android emulator and verify the VPN lifecycle."""
+"""Verify the VPN lifecycle and TCP forwarding on an Android emulator."""
 
 import re
 import subprocess
 import sys
 import time
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import xml.etree.ElementTree as ET
 
 PACKAGE = "io.github.segiter.freeconnect"
@@ -52,18 +54,46 @@ def wait_for(text, allow_system_dialogs=False):
     raise AssertionError(f"Missing control or state {text}: {visible(nodes)}")
 
 
-def smoke(apk):
+class TestResponse(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"FreeConnect tunnel test")
+
+
+def fetch_fixture(port):
+    command = f"printf 'GET / HTTP/1.0\r\n\r\n' | nc -w 5 10.0.2.2 {port}"
+    response = adb("shell", command)
+    assert "FreeConnect tunnel test" in response, response
+
+
+def tun_packets():
+    counters = adb("shell", "ip", "-s", "link", "show", "tun0")
+    matches = re.findall(r"(?:RX|TX):[^\n]*\n\s+\d+\s+(\d+)", counters)
+    assert len(matches) == 2, counters
+    return tuple(map(int, matches))
+
+
+def smoke(apk, port):
     adb("install", "-r", apk)
     adb("shell", "input", "keyevent", "82")
     adb("shell", "am", "start", "-W", "-n", f"{PACKAGE}/.MainActivity")
+    fetch_fixture(port)
     tap(wait_for("Автоматически"))
     tap(wait_for("ALT · Разбиение TCP"))
 
     for attempt in range(2):
         tap(wait_for("Включить"))
-        wait_for("Подключено", allow_system_dialogs=True)
+        wait_for("VPN активен", allow_system_dialogs=True)
         tun = adb("shell", "ip", "addr", "show", "tun0")
         assert "198.18.0.1" in tun and "fd00:fc::1" in tun, tun
+        before = tun_packets()
+        fetch_fixture(port)
+        after = tun_packets()
+        assert all(new > old for old, new in zip(before, after)), (before, after)
+        if attempt == 0:
+            wait_for("Проверить")
+            print("Probe results:", visible(screen()), flush=True)
         tap(wait_for("Отключить"))
         wait_for("Отключено")
         for _ in range(10):
@@ -76,8 +106,13 @@ def smoke(apk):
             time.sleep(0.5)
         else:
             raise AssertionError(f"VPN interface stayed active after stopping: {tun}")
-        print(f"VPN start and stop passed ({attempt + 1}/2)", flush=True)
+        print(f"VPN lifecycle and TCP forwarding passed ({attempt + 1}/2)", flush=True)
 
 
 if __name__ == "__main__":
-    smoke(sys.argv[1])
+    with ThreadingHTTPServer(("127.0.0.1", 0), TestResponse) as fixture:
+        threading.Thread(target=fixture.serve_forever, daemon=True).start()
+        try:
+            smoke(sys.argv[1], fixture.server_port)
+        finally:
+            fixture.shutdown()

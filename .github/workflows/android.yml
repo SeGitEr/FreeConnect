@@ -34,11 +34,11 @@ jobs:
           APK=app/build/outputs/apk/debug/app-debug.apk
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$APK"
           mkdir -p dist
-          cp "$APK" dist/FreeConnect-1.0-debug.apk
-          (cd dist && sha256sum FreeConnect-1.0-debug.apk > SHA256SUMS)
+          cp "$APK" dist/FreeConnect-1.0.1-debug.apk
+          (cd dist && sha256sum FreeConnect-1.0.1-debug.apk > SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
-          name: FreeConnect-1.0-${{ github.sha }}
+          name: FreeConnect-1.0.1-${{ github.sha }}
           path: dist/
           if-no-files-found: error
 
@@ -50,7 +50,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: FreeConnect-1.0-${{ github.sha }}
+          name: FreeConnect-1.0.1-${{ github.sha }}
           path: dist/
       - name: Enable KVM access for the emulator
         run: |
@@ -66,4 +66,4 @@ jobs:
           profile: pixel_2
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -no-audio -no-boot-anim
-          script: python3 tools/android_smoke.py dist/FreeConnect-1.0-debug.apk
+          script: python3 tools/android_smoke.py dist/FreeConnect-1.0.1-debug.apk

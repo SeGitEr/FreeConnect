@@ -31,6 +31,7 @@ class FreeConnectService : VpnService() {
 
     private data class Session(
         val network: NetworkKind,
+        val connection: Network,
         val strategy: Strategy,
         val relay: Relay,
         val tunnel: Tunnel
@@ -109,6 +110,7 @@ class FreeConnectService : VpnService() {
     }
 
     private fun startSession(token: Int, network: NetworkChoice, starting: ConnectionState) {
+        val connection = network.connection ?: return
         Runtime.record("Подключение · ${network.kind.title}")
         val selected = profiles.selected(network.kind)
         val options = if (selected == null) {
@@ -137,9 +139,9 @@ class FreeConnectService : VpnService() {
                     best = strategy
                     break
                 }
-                val measured = NetworkProbes.all(relay.port)
+                val measured = NetworkProbes.all(connection, relay.port)
                 val count = measured.values.count { it is ProbeResult.Reachable }
-                Runtime.record("${strategy.title} · HTTPS $count/${ServiceTarget.entries.size}")
+                Runtime.record("${strategy.title} · ${NetworkProbes.summary(measured)}")
                 if (count > score || results.isEmpty()) results = measured
                 if (count > score) {
                     best = strategy
@@ -151,13 +153,23 @@ class FreeConnectService : VpnService() {
             }
             if (token != generation.get()) return
             val strategy = best ?: run {
-                fail(token, starting.copy(probes = results),
-                    if (options.isEmpty()) "Профиль недоступен для этой сети"
-                    else "Проверка HTTPS не нашла рабочую стратегию")
+                val reason = if (options.isEmpty()) {
+                    "Профиль недоступен для этой сети"
+                } else {
+                    val direct = NetworkProbes.all(connection, null)
+                    if (token != generation.get()) return
+                    Runtime.record("Без VPN · ${NetworkProbes.summary(direct)}")
+                    if (direct.values.any { it is ProbeResult.Reachable }) {
+                        "Проверки через прокси завершились ошибкой"
+                    } else {
+                        "HTTPS недоступен напрямую и через прокси"
+                    }
+                }
+                fail(token, starting.copy(probes = results), reason)
                 return
             }
             val chosenRelay = relay ?: newRelay(token, strategy).also { relay = it }
-            val device = createInterface(network.connection!!)
+            val device = createInterface(connection)
             tunnel = try {
                 Tunnel(device, chosenRelay.port) { ended ->
                     commands.execute {
@@ -173,13 +185,13 @@ class FreeConnectService : VpnService() {
             }
             if (token != generation.get()) return
 
-            session = Session(network.kind, strategy, chosenRelay, tunnel)
+            session = Session(network.kind, connection, strategy, chosenRelay, tunnel)
             relay = null
             tunnel = null
             val active = ConnectionState(Phase.ACTIVE, network.kind, strategy,
                 checking = selected != null, probes = results)
             publish(token, active)
-            Runtime.record("Подключено · ${strategy.title}")
+            Runtime.record("VPN активен · ${strategy.title}")
             if (selected == null) {
                 if (score == ServiceTarget.entries.size) profiles.rememberSuccess(network.kind, strategy)
             } else {
@@ -237,13 +249,13 @@ class FreeConnectService : VpnService() {
     }
 
     private fun checkSession(token: Int, current: ConnectionState, active: Session) {
-        val results = NetworkProbes.all(active.relay.port)
+        val results = NetworkProbes.all(active.connection, active.relay.port)
         if (token != generation.get()) return
         val successful = results.values.count { it is ProbeResult.Reachable }
         if (successful == ServiceTarget.entries.size) {
             profiles.rememberSuccess(active.network, active.strategy)
         }
-        Runtime.record("Проверка HTTPS · $successful/${ServiceTarget.entries.size}")
+        Runtime.record("Через прокси · ${NetworkProbes.summary(results)}")
         publish(token, current.copy(checking = false, probes = results))
     }
 
