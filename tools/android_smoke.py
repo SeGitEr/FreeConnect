@@ -32,7 +32,7 @@ def wait_for(text, allow_system_dialogs=False):
     for _ in range(10):
         nodes = screen()
         for node in nodes:
-            resource = node.get("resource-id")
+            resource = node.get("resource-id", "")
             trusted_dialog = node.get("package") in {
                 "com.android.vpndialogs",
                 "com.android.permissioncontroller",
@@ -66,11 +66,16 @@ def smoke(apk):
         assert "198.18.0.1" in tun and "fd00:fc::1" in tun, tun
         tap(wait_for("Отключить"))
         wait_for("Отключено")
-        tun = subprocess.run(
-            ["adb", "shell", "ip", "addr", "show", "tun0"],
-            capture_output=True, text=True, timeout=10,
-        )
-        assert "198.18.0.1" not in tun.stdout and "fd00:fc::1" not in tun.stdout, tun.stdout
+        for _ in range(10):
+            tun = subprocess.run(
+                ["adb", "shell", "ip", "addr", "show", "tun0"],
+                capture_output=True, text=True, timeout=10,
+            ).stdout
+            if "198.18.0.1" not in tun and "fd00:fc::1" not in tun:
+                break
+            time.sleep(0.5)
+        else:
+            raise AssertionError(f"VPN interface stayed active after stopping: {tun}")
         print(f"VPN start and stop passed ({attempt + 1}/2)", flush=True)
 
 

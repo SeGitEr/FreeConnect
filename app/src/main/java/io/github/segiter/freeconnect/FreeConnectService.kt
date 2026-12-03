@@ -192,8 +192,9 @@ class FreeConnectService : VpnService() {
         } catch (_: LinkageError) {
             fail(token, starting, "Нативный движок недоступен на этом устройстве")
         } finally {
-            tunnel?.close()
+            tunnel?.requestStop()
             relay?.close()
+            tunnel?.close()
         }
     }
 
@@ -309,8 +310,9 @@ class FreeConnectService : VpnService() {
     private fun closeSession() {
         val active = session ?: return
         session = null
-        active.tunnel.close()
+        active.tunnel.requestStop()
         active.relay.close()
+        active.tunnel.close()
     }
 
     companion object {

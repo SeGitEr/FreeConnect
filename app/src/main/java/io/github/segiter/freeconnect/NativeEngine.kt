@@ -119,9 +119,13 @@ internal class Tunnel(
     fun awaitReady(): Boolean =
         ready.await(4, TimeUnit.SECONDS) && initialized.get() && !ended.get()
 
-    override fun close() {
+    fun requestStop() {
         if (stopping.compareAndSet(false, true)) nativeStop()
-        worker.join(3000)
+    }
+
+    override fun close() {
+        requestStop()
+        worker.join()
     }
 
     private fun nativeStop() {
