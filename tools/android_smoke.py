@@ -1,6 +1,7 @@
 """Verify the VPN lifecycle and TCP forwarding on an Android emulator."""
 
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -10,6 +11,7 @@ import xml.etree.ElementTree as ET
 
 PACKAGE = "io.github.segiter.freeconnect"
 WINDOW_DUMP = "/data/local/tmp/freeconnect-ui.xml"
+BODY = b"FreeConnect tunnel test\n" + b"x" * 32768
 
 
 def adb(*args):
@@ -58,23 +60,27 @@ class TestResponse(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(b"FreeConnect tunnel test")
+        self.wfile.write(BODY)
 
 
 def fetch_fixture(port):
     command = f"printf 'GET / HTTP/1.0\r\n\r\n' | nc -w 5 10.0.2.2 {port}"
-    response = adb("shell", command)
-    assert "FreeConnect tunnel test" in response, response
+    # Exercise the Android shell UID's normal route while using root only for counters.
+    response = adb("shell", f"su shell sh -c {shlex.quote(command)}")
+    assert response.endswith(BODY.decode()), response[:200]
 
 
-def tun_packets():
+def tun_bytes():
     counters = adb("shell", "ip", "-s", "link", "show", "tun0")
-    matches = re.findall(r"(?:RX|TX):[^\n]*\n\s+\d+\s+(\d+)", counters)
+    matches = re.findall(r"(?:RX|TX):[^\n]*\n\s+(\d+)", counters)
     assert len(matches) == 2, counters
     return tuple(map(int, matches))
 
 
 def smoke(apk, port):
+    adb("root")
+    adb("wait-for-device")
+    assert adb("shell", "id", "-u") == "0", "Emulator requires root to read TUN counters"
     adb("install", "-r", apk)
     adb("shell", "input", "keyevent", "82")
     adb("shell", "am", "start", "-W", "-n", f"{PACKAGE}/.MainActivity")
@@ -87,10 +93,10 @@ def smoke(apk, port):
         wait_for("VPN активен", allow_system_dialogs=True)
         tun = adb("shell", "ip", "addr", "show", "tun0")
         assert "198.18.0.1" in tun and "fd00:fc::1" in tun, tun
-        before = tun_packets()
+        before = tun_bytes()
         fetch_fixture(port)
-        after = tun_packets()
-        assert all(new > old for old, new in zip(before, after)), (before, after)
+        after = tun_bytes()
+        assert after[0] - before[0] >= len(BODY) and after[1] > before[1], (before, after)
         if attempt == 0:
             wait_for("Проверить")
             print("Probe results:", visible(screen()), flush=True)
