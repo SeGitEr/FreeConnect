@@ -1,0 +1,325 @@
+package io.github.segiter.freeconnect
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.VpnService
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import java.io.IOException
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+
+class FreeConnectService : VpnService() {
+    private val main = Handler(Looper.getMainLooper())
+    private val generation = AtomicInteger()
+    private val profiles by lazy { Profiles(this) }
+    private val connectivity by lazy { getSystemService(ConnectivityManager::class.java) }
+    private var wanted = false
+    private var listening = false
+    private var observedNetwork: NetworkChoice? = null
+
+    // Accessed only by the command executor.
+    private var session: Session? = null
+
+    private data class Session(
+        val network: NetworkKind,
+        val strategy: Strategy,
+        val relay: Relay,
+        val tunnel: Tunnel
+    )
+
+    private val callback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) { main.post { updateNetwork() } }
+        override fun onLost(network: Network) { main.post { updateNetwork() } }
+        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+            main.post { updateNetwork() }
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        getSystemService(NotificationManager::class.java).createNotificationChannel(
+            NotificationChannel(channel, "Локальное подключение", NotificationManager.IMPORTANCE_LOW)
+        )
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            START -> if (!wanted) {
+                wanted = true
+                beginForeground()
+                runCatching { connectivity.registerDefaultNetworkCallback(callback) }
+                    .onSuccess { listening = true }
+                observedNetwork = null
+                updateNetwork()
+            }
+            STOP -> stopRequest()
+            CHECK -> checkRequest()
+            RECONFIGURE -> if (wanted) {
+                observedNetwork = null
+                updateNetwork()
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    override fun onRevoke() {
+        main.post {
+            Runtime.record("Разрешение VPN отозвано системой")
+            stopRequest()
+        }
+    }
+
+    override fun onDestroy() {
+        wanted = false
+        generation.incrementAndGet()
+        stopListening()
+        commands.execute { closeSession() }
+        if (Runtime.state.phase != Phase.ERROR) Runtime.publish(ConnectionState())
+        super.onDestroy()
+    }
+
+    private fun updateNetwork() {
+        if (!wanted) return
+        val network = readNetwork(this)
+        if (network == observedNetwork) return
+        observedNetwork = network
+
+        val token = generation.incrementAndGet()
+        val starting = ConnectionState(
+            phase = Phase.STARTING,
+            network = network.kind,
+            error = if (network.connection == null) "Ожидаем доступную сеть" else null
+        )
+        Runtime.publish(starting)
+        commands.execute {
+            if (token == generation.get()) {
+                closeSession()
+                if (network.connection != null) startSession(token, network, starting)
+            }
+        }
+    }
+
+    private fun startSession(token: Int, network: NetworkChoice, starting: ConnectionState) {
+        Runtime.record("Подключение · ${network.kind.title}")
+        val selected = profiles.selected(network.kind)
+        val options = if (selected == null) {
+            StrategyOrder.candidates(profiles.lastSuccessful(network.kind), profiles.imported())
+        } else {
+            listOfNotNull(if (selected == AndroidPreset.IMPORTED) profiles.imported() else Strategy(selected))
+        }
+
+        var best: Strategy? = null
+        var results = emptyMap<ServiceTarget, ProbeResult>()
+        var score = 0
+        var relay: Relay? = null
+        var tunnel: Tunnel? = null
+
+        try {
+            for (strategy in options) {
+                if (token != generation.get()) return
+                publish(token, starting.copy(strategy = strategy, checking = selected == null))
+                try {
+                    relay = newRelay(token, strategy)
+                } catch (_: IOException) {
+                    Runtime.record("${strategy.title} · движок недоступен")
+                    continue
+                }
+                if (selected != null) {
+                    best = strategy
+                    break
+                }
+                val measured = NetworkProbes.all(relay.port)
+                val count = measured.values.count { it is ProbeResult.Reachable }
+                Runtime.record("${strategy.title} · HTTPS $count/${ServiceTarget.entries.size}")
+                if (count > score || results.isEmpty()) results = measured
+                if (count > score) {
+                    best = strategy
+                    score = count
+                }
+                if (count == ServiceTarget.entries.size) break
+                relay.close()
+                relay = null
+            }
+            if (token != generation.get()) return
+            val strategy = best ?: run {
+                fail(token, starting.copy(probes = results),
+                    if (options.isEmpty()) "Профиль недоступен для этой сети"
+                    else "Проверка HTTPS не нашла рабочую стратегию")
+                return
+            }
+            val chosenRelay = relay ?: newRelay(token, strategy).also { relay = it }
+            val device = createInterface(network.connection!!)
+            tunnel = try {
+                Tunnel(device, chosenRelay.port) { ended ->
+                    commands.execute {
+                        if (session?.tunnel === ended) fail(token, starting, "Обработка трафика остановилась")
+                    }
+                }
+            } catch (error: Exception) {
+                device.close()
+                throw error
+            }
+            if (!tunnel.awaitReady() || !chosenRelay.isRunning()) {
+                throw IOException("Native tunnel did not start")
+            }
+            if (token != generation.get()) return
+
+            session = Session(network.kind, strategy, chosenRelay, tunnel)
+            relay = null
+            tunnel = null
+            val active = ConnectionState(Phase.ACTIVE, network.kind, strategy,
+                checking = selected != null, probes = results)
+            publish(token, active)
+            Runtime.record("Подключено · ${strategy.title}")
+            if (selected == null) {
+                if (score == ServiceTarget.entries.size) profiles.rememberSuccess(network.kind, strategy)
+            } else {
+                checkSession(token, active, session!!)
+            }
+        } catch (_: SecurityException) {
+            fail(token, starting, "Разреши системное VPN-подключение")
+        } catch (_: Exception) {
+            fail(token, starting, "Не удалось запустить локальное подключение")
+        } catch (_: LinkageError) {
+            fail(token, starting, "Нативный движок недоступен на этом устройстве")
+        } finally {
+            tunnel?.close()
+            relay?.close()
+        }
+    }
+
+    private fun newRelay(token: Int, strategy: Strategy) = Relay(strategy) { ended ->
+        commands.execute {
+            if (session?.relay === ended) fail(token, Runtime.state, "Локальный прокси остановился")
+        }
+    }
+
+    private fun createInterface(network: Network) = Builder()
+        .setSession("FreeConnect")
+        .setConfigureIntent(openApp())
+        .setMtu(1500)
+        .addAddress("198.18.0.1", 32)
+        .addRoute("0.0.0.0", 0)
+        .addAddress("fd00:fc::1", 128)
+        .addRoute("::", 0)
+        .addDisallowedApplication(packageName)
+        .setUnderlyingNetworks(arrayOf(network))
+        .apply {
+            connectivity.getLinkProperties(network)?.dnsServers
+                ?.filterNot { it.isLinkLocalAddress }
+                ?.forEach { addDnsServer(it) }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val capabilities = connectivity.getNetworkCapabilities(network)
+                setMetered(capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) != true)
+            }
+        }
+        .establish() ?: throw IOException("VPN interface unavailable")
+
+    private fun checkRequest() {
+        val current = Runtime.state
+        if (!wanted || current.phase != Phase.ACTIVE || current.checking) return
+        val token = generation.get()
+        Runtime.publish(current.copy(checking = true))
+        commands.execute {
+            val active = session
+            if (token == generation.get() && active != null) checkSession(token, current, active)
+        }
+    }
+
+    private fun checkSession(token: Int, current: ConnectionState, active: Session) {
+        val results = NetworkProbes.all(active.relay.port)
+        if (token != generation.get()) return
+        val successful = results.values.count { it is ProbeResult.Reachable }
+        if (successful == ServiceTarget.entries.size) {
+            profiles.rememberSuccess(active.network, active.strategy)
+        }
+        Runtime.record("Проверка HTTPS · $successful/${ServiceTarget.entries.size}")
+        publish(token, current.copy(checking = false, probes = results))
+    }
+
+    private fun beginForeground() {
+        val stop = PendingIntent.getService(this, 1, Intent(this, javaClass).setAction(STOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val notification = Notification.Builder(this, channel)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle("FreeConnect")
+            .setContentText("Локальная обработка подключения")
+            .setContentIntent(openApp())
+            .setOngoing(true)
+            .addAction(Notification.Action.Builder(null, "Отключить", stop).build())
+            .build()
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(notificationId, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(notificationId, notification)
+        }
+    }
+
+    private fun openApp() = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+
+    private fun publish(token: Int, next: ConnectionState) {
+        main.post { if (token == generation.get()) Runtime.publish(next) }
+    }
+
+    private fun fail(token: Int, previous: ConnectionState, reason: String) {
+        closeSession()
+        main.post {
+            if (token != generation.get()) return@post
+            wanted = false
+            stopListening()
+            Runtime.record(reason)
+            Runtime.publish(previous.copy(phase = Phase.ERROR, checking = false, error = reason))
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
+    }
+
+    private fun stopRequest() {
+        wanted = false
+        stopListening()
+        val token = generation.incrementAndGet()
+        Runtime.publish(Runtime.state.copy(phase = Phase.STOPPING, checking = false))
+        commands.execute {
+            closeSession()
+            main.post {
+                if (token != generation.get()) return@post
+                Runtime.record("Подключение отключено")
+                Runtime.publish(ConnectionState())
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
+        }
+    }
+
+    private fun stopListening() {
+        if (listening) connectivity.unregisterNetworkCallback(callback)
+        listening = false
+    }
+
+    private fun closeSession() {
+        val active = session ?: return
+        session = null
+        active.tunnel.close()
+        active.relay.close()
+    }
+
+    companion object {
+        const val START = "io.github.segiter.freeconnect.START"
+        const val STOP = "io.github.segiter.freeconnect.STOP"
+        const val CHECK = "io.github.segiter.freeconnect.CHECK"
+        const val RECONFIGURE = "io.github.segiter.freeconnect.RECONFIGURE"
+        private const val channel = "freeconnect_vpn"
+        private const val notificationId = 1
+        private val commands = Executors.newSingleThreadExecutor { Thread(it, "freeconnect-control") }
+    }
+}

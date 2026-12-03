@@ -1,0 +1,134 @@
+package io.github.segiter.freeconnect
+
+import android.os.ParcelFileDescriptor
+import java.io.Closeable
+import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.thread
+
+internal class NativeEngine(private val ready: () -> Unit = {}) {
+    companion object {
+        init { System.loadLibrary("freeconnect") }
+    }
+
+    external fun openProxy(mode: Int, position: Int): Long
+    external fun runProxy(descriptor: Int): Int
+    external fun stopProxy(descriptor: Int)
+    external fun closeProxy(descriptor: Int)
+    external fun runTunnel(fd: Int, config: String): Int
+    external fun stopTunnel()
+
+    @Suppress("unused") // Invoked by the tunnel after its native initialization.
+    fun onTunnelReady() = ready()
+}
+
+internal class Relay(strategy: Strategy, onExit: (Relay) -> Unit) : Closeable {
+    private val engine = NativeEngine()
+    private val guard = Any()
+    private var running = true
+    private var stopping = false
+    private val descriptor: Int
+    val port: Int
+    private val worker: Thread
+
+    init {
+        check(inUse.compareAndSet(false, true)) { "Relay is still stopping" }
+        val opened = engine.openProxy(strategy.preset.nativeMode, strategy.position)
+        if (opened < 0) {
+            inUse.set(false)
+            throw IOException("Could not start local relay")
+        }
+        descriptor = (opened shr 16).toInt()
+        port = (opened and 0xffff).toInt()
+        worker = thread(name = "freeconnect-relay") {
+            try {
+                engine.runProxy(descriptor)
+            } finally {
+                val unexpected = synchronized(guard) {
+                    engine.closeProxy(descriptor)
+                    running = false
+                    inUse.set(false)
+                    !stopping
+                }
+                if (unexpected) onExit(this)
+            }
+        }
+    }
+
+    override fun close() {
+        synchronized(guard) {
+            stopping = true
+            if (running) engine.stopProxy(descriptor)
+        }
+        worker.join(3000)
+    }
+
+    fun isRunning(): Boolean = synchronized(guard) { running }
+
+    private companion object {
+        val inUse = AtomicBoolean()
+    }
+}
+
+internal class Tunnel(
+    private val descriptor: ParcelFileDescriptor,
+    relayPort: Int,
+    onExit: (Tunnel) -> Unit
+) : Closeable {
+    private val ready = CountDownLatch(1)
+    private val stopping = AtomicBoolean()
+    private val initialized = AtomicBoolean()
+    private val ended = AtomicBoolean()
+    private val engine = NativeEngine {
+        initialized.set(true)
+        ready.countDown()
+        if (stopping.get()) nativeStop()
+    }
+
+    private val config = """
+        tunnel:
+          mtu: 1500
+        socks5:
+          address: 127.0.0.1
+          port: $relayPort
+          udp: udp
+        misc:
+          log-level: error
+          task-stack-size: 81920
+    """.trimIndent()
+
+    private val worker: Thread
+
+    init {
+        check(inUse.compareAndSet(false, true)) { "Tunnel is still stopping" }
+        worker = thread(name = "freeconnect-tunnel") {
+            try {
+                engine.runTunnel(descriptor.fd, config)
+            } finally {
+                ended.set(true)
+                runCatching { descriptor.close() }
+                inUse.set(false)
+                ready.countDown()
+                if (!stopping.get()) onExit(this)
+            }
+        }
+    }
+
+    fun awaitReady(): Boolean =
+        ready.await(4, TimeUnit.SECONDS) && initialized.get() && !ended.get()
+
+    override fun close() {
+        if (stopping.compareAndSet(false, true)) nativeStop()
+        worker.join(3000)
+    }
+
+    private fun nativeStop() {
+        if (!ended.get()) engine.stopTunnel()
+    }
+
+    private companion object {
+        val inUse = AtomicBoolean()
+    }
+}
