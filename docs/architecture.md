@@ -1,4 +1,4 @@
-# FreeConnect 1.0
+# FreeConnect 1.2.0
 
 Android local DPI circumvention project. Kotlin UI, native engine, Android VpnService. No remote relay by default.
 
