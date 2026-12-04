@@ -166,13 +166,7 @@ class MainActivity : Activity() {
         stateLabel.text = when (current.phase) {
             Phase.OFF -> "Отключено"
             Phase.STARTING -> if (current.checking) "Подбираем стратегию" else "Подключаемся"
-            Phase.ACTIVE -> when {
-                current.checking -> "Туннель активен · проверка"
-                current.probes.isEmpty() -> "Туннель активен"
-                reachableCount == 0 -> "Туннель активен · 0/3"
-                reachableCount < ServiceTarget.entries.size -> "Туннель активен · $reachableCount/3"
-                else -> "Туннель активен · доступ есть"
-            }
+            Phase.ACTIVE -> "VPN активен"
             Phase.STOPPING -> "Отключаемся"
             Phase.ERROR -> "Ошибка подключения"
         }
@@ -182,6 +176,10 @@ class MainActivity : Activity() {
             current.wireGuard && current.wireGuardHandshake == true -> "WireGuard · сервер ответил"
             current.wireGuard && current.phase == Phase.ACTIVE -> "WireGuard · ожидаем ответ сервера"
             current.wireGuard || profiles.wireGuardSelected -> "WireGuard"
+            current.phase == Phase.ACTIVE && current.checking ->
+                "${current.strategy?.title ?: "Локальный профиль"} · проверка сервисов"
+            current.phase == Phase.ACTIVE && current.probes.isNotEmpty() ->
+                "${current.strategy?.title ?: "Локальный профиль"} · доступ $reachableCount/${ServiceTarget.entries.size}"
             else -> current.strategy?.title ?: "Локальное подключение"
         }
         power.text = when (current.phase) {
