@@ -5,3 +5,6 @@
 .cxx/
 local.properties
 *.iml
+
+/app/src/main/jniLibs/
+/app/src/main/assets/licenses/Zapret-tpws.txt

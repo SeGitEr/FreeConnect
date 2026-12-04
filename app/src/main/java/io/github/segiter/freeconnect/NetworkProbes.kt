@@ -40,7 +40,8 @@ sealed interface ProbeResult {
     data class Failure(val stage: ProbeStage, val timeout: Boolean = false, val socksCode: Int? = null) : ProbeResult {
         override val detail get() = when {
             timeout -> "${stage.label} · тайм-аут"
-            socksCode != null -> "${stage.label} · ошибка $socksCode"
+            socksCode == 4 -> "${stage.label} · SOCKS 4: узел недоступен"
+            socksCode != null -> "${stage.label} · SOCKS $socksCode"
             else -> "${stage.label} · ошибка"
         }
     }
@@ -67,14 +68,15 @@ object NetworkProbes {
     fun all(
         network: Network,
         port: Int?,
+        quick: Boolean = false,
         routed: (InetAddress) -> Boolean = { true }
     ): Map<ServiceTarget, ProbeResult> {
         val workers = Executors.newFixedThreadPool(ServiceTarget.entries.size)
         return try {
             val targets = ServiceTarget.entries.associateWith { Progress() }
             val jobs = workers.invokeAll(
-                targets.map { (target, progress) -> Callable { check(target, network, port, progress, routed) } },
-                totalTimeout,
+                targets.map { (target, progress) -> Callable { check(target, network, port, progress, routed, quick) } },
+                if (quick) 5L else totalTimeout,
                 TimeUnit.SECONDS
             )
             targets.entries.zip(jobs).associate { (entry, job) ->
@@ -99,7 +101,8 @@ object NetworkProbes {
         network: Network,
         port: Int?,
         progress: Progress,
-        routed: (InetAddress) -> Boolean
+        routed: (InetAddress) -> Boolean,
+        quick: Boolean
     ): ProbeResult {
         val resolved = try {
             network.getAllByName(target.host).toList().distinct()
@@ -110,11 +113,11 @@ object NetworkProbes {
         val addresses = resolved.filter(routed)
         val first = addresses.firstOrNull() ?: return ProbeResult.Failure(ProbeStage.ROUTE)
         val alternateFamily = addresses.firstOrNull { it.javaClass != first.javaClass }
-        val candidates = (listOfNotNull(first, alternateFamily) + addresses).distinct().take(3)
+        val candidates = (listOfNotNull(first, alternateFamily) + addresses).distinct().take(if (quick) 2 else 3)
         var failure: ProbeResult.Failure? = null
         for (address in candidates) {
             if (Thread.currentThread().isInterrupted) break
-            val result = checkAddress(target, network, address, port, progress)
+            val result = checkAddress(target, network, address, port, progress, if (quick) 2000 else attemptTimeout)
             if (result !is ProbeResult.Failure) return result
             if (failure == null || result.stage >= failure.stage) failure = result
         }
@@ -122,17 +125,17 @@ object NetworkProbes {
     }
 
     private fun checkAddress(
-        target: ServiceTarget, network: Network, address: InetAddress, port: Int?, progress: Progress
+        target: ServiceTarget, network: Network, address: InetAddress, port: Int?, progress: Progress, timeout: Int
     ): ProbeResult {
         progress.stage = if (port == null) ProbeStage.TCP else ProbeStage.PROXY
         return try {
             Socket(Proxy.NO_PROXY).use { socket ->
-                socket.soTimeout = attemptTimeout
+                socket.soTimeout = timeout
                 if (port == null) {
                     network.bindSocket(socket)
-                    socket.connect(InetSocketAddress(address, 443), attemptTimeout)
+                    socket.connect(InetSocketAddress(address, 443), timeout)
                 } else {
-                    socket.connect(InetSocketAddress("127.0.0.1", port), attemptTimeout)
+                    socket.connect(InetSocketAddress("127.0.0.1", port), timeout)
                     progress.stage = ProbeStage.SOCKS
                     LocalSocks.connect(socket.inputStream, socket.outputStream, address, 443) {
                         progress.stage = ProbeStage.UPSTREAM
@@ -140,7 +143,7 @@ object NetworkProbes {
                 }
                 progress.stage = ProbeStage.TLS
                 (tls.createSocket(socket, target.host, 443, true) as SSLSocket).use { secure ->
-                    secure.soTimeout = attemptTimeout
+                    secure.soTimeout = timeout
                     secure.sslParameters = secure.sslParameters.apply {
                         endpointIdentificationAlgorithm = "HTTPS"
                         serverNames = listOf(SNIHostName(target.host))

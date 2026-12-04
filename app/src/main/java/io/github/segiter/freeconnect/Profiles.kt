@@ -7,6 +7,7 @@ enum class NetworkKind(val title: String) {
 }
 
 enum class AndroidPreset(val title: String, val nativeMode: Int) {
+    TPWS("TPWS · оригинальный Zapret (TCP)", 0),
     ALT12("ALT12 · Android-адаптация", 5),
     ALT11("ALT11 · Android-адаптация", 4),
     ALT13("ALT13 · Android-адаптация", 6),
@@ -24,6 +25,7 @@ data class Strategy(val preset: AndroidPreset, val position: Int = 1) {
 object StrategyOrder {
     fun candidates(last: Strategy?, imported: Strategy?, partial: Strategy? = null): List<Strategy> = listOfNotNull(
         last?.takeIf { it.preset != AndroidPreset.IMPORTED || it == imported },
+        Strategy(AndroidPreset.TPWS),
         partial?.takeIf { it.preset != AndroidPreset.IMPORTED || it == imported },
         Strategy(AndroidPreset.ALT12),
         Strategy(AndroidPreset.ALT11),

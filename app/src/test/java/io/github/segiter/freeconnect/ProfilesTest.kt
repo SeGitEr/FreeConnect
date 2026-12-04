@@ -10,6 +10,7 @@ class ProfilesTest {
     fun autoPrioritizesAlt12AndAlt11BeforeLegacyPresets() {
         assertEquals(
             listOf(
+                Strategy(AndroidPreset.TPWS),
                 Strategy(AndroidPreset.ALT12),
                 Strategy(AndroidPreset.ALT11),
                 Strategy(AndroidPreset.ALT13),
@@ -17,7 +18,7 @@ class ProfilesTest {
                 Strategy(AndroidPreset.ALT_TCP),
                 Strategy(AndroidPreset.ALT_TLS)
             ),
-            StrategyOrder.candidates(null, null).take(6)
+            StrategyOrder.candidates(null, null).take(7)
         )
     }
 
@@ -27,6 +28,7 @@ class ProfilesTest {
         assertEquals(
             listOf(
                 known,
+                Strategy(AndroidPreset.TPWS),
                 Strategy(AndroidPreset.ALT12),
                 Strategy(AndroidPreset.ALT11),
                 Strategy(AndroidPreset.ALT13),
@@ -54,6 +56,7 @@ class ProfilesTest {
         assertEquals(
             listOf(
                 best,
+                Strategy(AndroidPreset.TPWS),
                 partial,
                 Strategy(AndroidPreset.ALT12),
                 Strategy(AndroidPreset.ALT11),
@@ -61,7 +64,7 @@ class ProfilesTest {
                 Strategy(AndroidPreset.EXP),
                 Strategy(AndroidPreset.ALT_TCP)
             ),
-            StrategyOrder.candidates(best, null, partial).take(7)
+            StrategyOrder.candidates(best, null, partial).take(8)
         )
     }
 

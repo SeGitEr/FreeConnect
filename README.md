@@ -1,3 +1,7 @@
+## FreeConnect 1.4.0 (experimental upstream tpws backend)
+
+New selectable mode TPWS starts the original bol-van/zapret v72.13 tpws executable compiled for Android from pinned upstream commit 87e058624c72863db53bdaf7fb6f16576dddb6ab. A loopback SOCKS5 bridge routes TCP CONNECT to tpws and UDP ASSOCIATE to the previous native relay. No root, no remote VPN relay, no Windows executable or kernel driver. This is the original TCP component, not a full winws/nfqws packet-level port. The mode uses one initial TCP split configuration and does not promise UDP/QUIC/voice bypass. Auto checks a direct baseline and at most four candidate profiles with shorter timeouts; manual profiles remain available. On Linux CI or local Linux, run `bash tools/build_tpws.sh` after installing the specified NDK before assembling the APK. The new mode must pass real-device testing; emulator fixture traffic cannot demonstrate bypass of provider restrictions.
+
 ## FreeConnect 1.3.0 — Zapret 1.10.4
 
 Новые экспериментальные Android-профили ALT13 и EXP; обновлены ALT11/ALT12. Использованы шаблоны ACTIVE_DISCORD_UDP, TLS Sferum и Sochi Park из архива пользователя. Сохранены старые стратегии. Все 22 Windows-конфигурации перечислены в [каталоге](docs/zapret-1.10.4.md). Это не полный перенос 22 стратегий. Проверки CI не доказывают обход DPI на реальной сети.

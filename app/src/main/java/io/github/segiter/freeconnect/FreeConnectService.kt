@@ -127,7 +127,7 @@ class FreeConnectService : VpnService() {
                 profiles.lastSuccessful(network.kind),
                 profiles.imported(),
                 profiles.lastPartiallySuccessful(network.kind)
-            )
+            ).take(4)
         } else {
             listOfNotNull(if (selected == AndroidPreset.IMPORTED) profiles.imported() else Strategy(selected))
         }
@@ -137,41 +137,35 @@ class FreeConnectService : VpnService() {
         var score = 0
         var relay: Relay? = null
         var tunnel: Tunnel? = null
-        val attempts = linkedMapOf<Strategy, Map<ServiceTarget, ProbeResult>>()
 
         try {
-            for (index in 0..options.size) {
+            val baseline = if (selected == null) NetworkProbes.all(connection, null, quick = true) else emptyMap()
+            if (token != generation.get()) return
+            if (baseline.isNotEmpty()) Runtime.record("Без VPN · ${NetworkProbes.summary(baseline)}")
+            for (index in options.indices) {
                 if (token != generation.get()) return
-                val repeated = index == options.size
-                val strategy = if (repeated) {
-                    if (best != null || selected != null) break
-                    StrategyOrder.retryCandidate(attempts) ?: break
-                } else {
-                    options[index]
-                }
+                val strategy = options[index]
                 publish(token, starting.copy(strategy = strategy, checking = selected == null))
                 try {
                     relay = newRelay(token, strategy)
                 } catch (_: IOException) {
-                    Runtime.record("${strategy.title} · движок недоступен")
+                    Runtime.record("${strategy.title} · движок недоступен (запуск локального прокси)")
                     continue
                 }
                 if (selected != null) {
                     best = strategy
                     break
                 }
-                val measured = NetworkProbes.all(connection, relay.port)
+                val measured = NetworkProbes.all(connection, relay.port, quick = true)
                 if (token != generation.get()) return
                 val count = measured.values.count { it is ProbeResult.Reachable }
-                val label = if (repeated) "Повтор · ${strategy.title}" else strategy.title
-                Runtime.record("$label · ${NetworkProbes.summary(measured)}")
-                if (!repeated) attempts[strategy] = measured
-                if (count > score || results.isEmpty() || repeated) results = measured
+                Runtime.record("${strategy.title} · ${NetworkProbes.summary(measured)}")
+                if (count > score || results.isEmpty()) results = measured
                 if (count > score) {
                     best = strategy
                     score = count
                 }
-                if (count == ServiceTarget.entries.size || repeated && count > 0) break
+                if (count == ServiceTarget.entries.size) break
                 relay.close()
                 relay = null
             }
@@ -180,9 +174,7 @@ class FreeConnectService : VpnService() {
                 val reason = if (options.isEmpty()) {
                     "Профиль недоступен для этой сети"
                 } else {
-                    val direct = NetworkProbes.all(connection, null)
-                    if (token != generation.get()) return
-                    Runtime.record("Без VPN · ${NetworkProbes.summary(direct)}")
+                    val direct = baseline
                     if (direct.values.any { it is ProbeResult.Reachable }) {
                         "Проверки через прокси завершились ошибкой"
                     } else {
@@ -294,7 +286,7 @@ class FreeConnectService : VpnService() {
         ))
     }
 
-    private fun newRelay(token: Int, strategy: Strategy) = Relay(strategy) { ended ->
+    private fun newRelay(token: Int, strategy: Strategy) = Relay(this, strategy) { ended ->
         commands.execute {
             if (session?.relay === ended) fail(token, Runtime.state, "Локальный прокси остановился")
         }

@@ -1,6 +1,7 @@
 package io.github.segiter.freeconnect
 
 import android.os.ParcelFileDescriptor
+import android.content.Context
 import java.io.Closeable
 import java.io.IOException
 import java.util.concurrent.CountDownLatch
@@ -24,13 +25,15 @@ internal class NativeEngine(private val ready: () -> Unit = {}) {
     fun onTunnelReady() = ready()
 }
 
-internal class Relay(strategy: Strategy, onExit: (Relay) -> Unit) : Closeable {
+internal class Relay(context: Context, strategy: Strategy, onExit: (Relay) -> Unit) : Closeable {
     private val engine = NativeEngine()
     private val guard = Any()
     private var running = true
     private var stopping = false
     private val descriptor: Int
-    val port: Int
+    private val nativePort: Int
+    @Volatile private var bridge: TpwsBridge? = null
+    val port: Int get() = bridge?.port ?: nativePort
     private val worker: Thread
 
     init {
@@ -41,7 +44,7 @@ internal class Relay(strategy: Strategy, onExit: (Relay) -> Unit) : Closeable {
             throw IOException("Could not start local relay")
         }
         descriptor = (opened shr 16).toInt()
-        port = (opened and 0xffff).toInt()
+        nativePort = (opened and 0xffff).toInt()
         worker = thread(name = "freeconnect-relay") {
             try {
                 engine.runProxy(descriptor)
@@ -52,12 +55,23 @@ internal class Relay(strategy: Strategy, onExit: (Relay) -> Unit) : Closeable {
                     inUse.set(false)
                     !stopping
                 }
+                bridge?.close()
                 if (unexpected) onExit(this)
+            }
+        }
+        if (strategy.preset == AndroidPreset.TPWS) {
+            try {
+                bridge = TpwsBridge(context, nativePort)
+                if (!isRunning()) throw IOException("tpws relay stopped during startup")
+            } catch (error: Exception) {
+                close()
+                throw IOException("tpws startup failed", error)
             }
         }
     }
 
     override fun close() {
+        bridge?.close()
         synchronized(guard) {
             stopping = true
             if (running) engine.stopProxy(descriptor)
@@ -65,7 +79,7 @@ internal class Relay(strategy: Strategy, onExit: (Relay) -> Unit) : Closeable {
         worker.join(3000)
     }
 
-    fun isRunning(): Boolean = synchronized(guard) { running }
+    fun isRunning(): Boolean = synchronized(guard) { running && (bridge?.isRunning() != false) }
 
     private companion object {
         val inUse = AtomicBoolean()

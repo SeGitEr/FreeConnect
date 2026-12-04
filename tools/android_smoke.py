@@ -157,7 +157,8 @@ def smoke(apk, port):
 def smoke_new_profiles(port):
     current = "ALT · Разбиение TCP"
     for title in ("ALT12 · Android-адаптация", "ALT11 · Android-адаптация",
-                  "ALT13 · Android-адаптация", "EXP · Android-эксперимент"):
+                  "ALT13 · Android-адаптация", "EXP · Android-эксперимент",
+                  "TPWS · оригинальный Zapret (TCP)"):
         tap(wait_for(current))
         tap(wait_for(title))
         tap(wait_for("Включить"))
