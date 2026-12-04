@@ -9,6 +9,8 @@ enum class NetworkKind(val title: String) {
 enum class AndroidPreset(val title: String, val nativeMode: Int) {
     ALT12("ALT12 · Android-адаптация", 5),
     ALT11("ALT11 · Android-адаптация", 4),
+    ALT13("ALT13 · Android-адаптация", 6),
+    EXP("EXP · Android-эксперимент", 7),
     ALT_TCP("ALT · Разбиение TCP", 0),
     ALT_TLS("ALT · Разбиение TLS", 1),
     FAKE_TLS("FAKE · TLS", 2),
@@ -25,6 +27,8 @@ object StrategyOrder {
         partial?.takeIf { it.preset != AndroidPreset.IMPORTED || it == imported },
         Strategy(AndroidPreset.ALT12),
         Strategy(AndroidPreset.ALT11),
+        Strategy(AndroidPreset.ALT13),
+        Strategy(AndroidPreset.EXP),
         Strategy(AndroidPreset.ALT_TCP),
         Strategy(AndroidPreset.ALT_TLS),
         Strategy(AndroidPreset.FAKE_TLS),

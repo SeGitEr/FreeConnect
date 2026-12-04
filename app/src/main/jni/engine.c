@@ -157,7 +157,7 @@ static int set_udp_rule(
 }
 
 /*
- * Android approximation of Flowseal ALT11/ALT12.
+ * Android approximation of Flowseal 1.10.4 ALT11/ALT12/ALT13/EXP.
  *
  * The Windows rules use WinDivert packet manipulation, timestamp fooling,
  * sequence overlap and L7 Discord/STUN classification. ByeDPI operates on
@@ -186,6 +186,9 @@ static int configure_alt_profile(int mode, int position)
         "ytimg.com\n"
         "ytimg.l.google.com\n"
         "play.google.com\n"
+        "stable.dl2.discordapp.net\n"
+        "fonts.googleapis.com\n"
+        "www.gstatic.com\n"
         "google.ru";
 
     static const char general_domains[] =
@@ -231,6 +234,15 @@ static int configure_alt_profile(int mode, int position)
         "discordsays.com\n"
         "discordsez.com\n"
         "discordstatus.com\n"
+        "zendesk.com\n"
+        "frankerfacez.com\n"
+        "ffzap.com\n"
+        "betterttv.net\n"
+        "7tv.app\n"
+        "7tv.io\n"
+        "localizeapi.com\n"
+        "klipy.com\n"
+        "live-video.net\n"
         "telegram.org\n"
         "telegram.me\n"
         "t.me\n"
@@ -241,41 +253,46 @@ static int configure_alt_profile(int mode, int position)
 
     static const char discord_media[] = "discord.media";
 
-    const int is_alt11 = (mode == 4);
     const long base_position = position > 480 ? 480 : position;
-    const long split_delta = is_alt11 ? 8 : 32;
-    const int discord_repeats = is_alt11 ? 6 : 3;
+    const long split_delta = mode == 4 ? 8 : 32;
+    const int discord_repeats = mode == 4 ? 6 : mode == 5 ? 3 : mode == 6 ? 5 : 4;
+    const char *general_payload = mode == 6 ? FC_TLS_SOCHI_B64 : FC_TLS_SFERUM_B64;
 
-    const int rule_count = 7;
+    /* Use individual port rules because this pinned upstream compares ports
+     * in network byte order. A broad numeric range would match unrelated ports. */
+    const uint16_t discord_ports[] = {2053, 2083, 2087, 2096, 8443};
+    const int rule_count = 2 + 5 + 1 + 51 + 101 + 1;
     params.dp = calloc((size_t)rule_count, sizeof(*params.dp));
     if (!params.dp)
         return -1;
     params.dp_count = rule_count;
-
-    if (set_tcp_rule(&params.dp[0], 443, 443, google_domains,
-                     FC_TLS_GOOGLE_B64, base_position, split_delta) < 0)
+    int i = 0;
+    if (set_tcp_rule(&params.dp[i++], 443, 443, google_domains,
+                     FC_TLS_GOOGLE_B64, base_position, split_delta) < 0 ||
+        set_tcp_rule(&params.dp[i++], 443, 443, general_domains,
+                     general_payload, base_position, mode == 6 ? 32 : 8) < 0)
         return -1;
-
-    if (set_tcp_rule(&params.dp[1], 80, 443, general_domains,
-                     FC_TLS_MAX_B64, base_position, 8) < 0)
+    for (size_t j = 0; j < sizeof(discord_ports)/sizeof(discord_ports[0]); j++) {
+        uint16_t port = discord_ports[j];
+        if (set_tcp_rule(&params.dp[i++], port, port, discord_media,
+                         FC_TLS_GOOGLE_B64, base_position, 8) < 0)
+            return -1;
+    }
+    if (set_udp_rule(&params.dp[i++], 443, 443, 11, FC_QUIC_GOOGLE_B64) < 0)
         return -1;
-
-    if (set_tcp_rule(&params.dp[2], 2053, 8443, discord_media,
-                     FC_TLS_GOOGLE_B64, base_position, 8) < 0)
-        return -1;
-
-    if (set_udp_rule(&params.dp[3], 443, 443, 11, FC_QUIC_GOOGLE_B64) < 0)
-        return -1;
-
-    if (set_udp_rule(&params.dp[4], 19294, 19344, discord_repeats,
-                     is_alt11 ? FC_QUIC_DISCORD_B64 : FC_STUN_B64) < 0)
-        return -1;
-
-    if (set_udp_rule(&params.dp[5], 50000, 50100, discord_repeats,
-                     FC_QUIC_DISCORD_B64) < 0)
-        return -1;
-
-    /* dp[6] is the unmodified fallback for all other TCP and UDP traffic. */
+    /* ByeDPI supports one fake payload per rule. ALT12/EXP cannot reproduce
+     * the original multi-payload, L7 and cutoff semantics. */
+    for (int port = 19294; port <= 19344; port++) {
+        if (set_udp_rule(&params.dp[i++], port, port, discord_repeats,
+                         mode == 5 ? FC_STUN_B64 : FC_ACTIVE_DISCORD_B64) < 0)
+            return -1;
+    }
+    for (int port = 50000; port <= 50100; port++) {
+        if (set_udp_rule(&params.dp[i++], port, port, discord_repeats,
+                         FC_ACTIVE_DISCORD_B64) < 0)
+            return -1;
+    }
+    /* Leave the final rule unmodified for all other traffic. */
     return 0;
 }
 
@@ -285,7 +302,7 @@ Java_io_github_segiter_freeconnect_NativeEngine_openProxy(
 {
     (void)env;
     (void)self;
-    if (mode < 0 || mode > 5 || position < 1 || position > 512)
+    if (mode < 0 || mode > 7 || position < 1 || position > 512)
         return -1;
 
     params = proxy_defaults;
@@ -294,7 +311,7 @@ Java_io_github_segiter_freeconnect_NativeEngine_openProxy(
     if (!params.mempool || params.def_ttl < 1)
         goto error;
 
-    if (mode == 4 || mode == 5) {
+    if (mode >= 4) {
         if (configure_alt_profile(mode, position) < 0)
             goto error;
     } else {

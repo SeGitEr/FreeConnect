@@ -154,6 +154,26 @@ def smoke(apk, port):
         print(f"VPN lifecycle and TCP forwarding passed ({attempt + 1}/2)", flush=True)
 
 
+def smoke_new_profiles(port):
+    current = "ALT · Разбиение TCP"
+    for title in ("ALT12 · Android-адаптация", "ALT11 · Android-адаптация",
+                  "ALT13 · Android-адаптация", "EXP · Android-эксперимент"):
+        tap(wait_for(current))
+        tap(wait_for(title))
+        tap(wait_for("Включить"))
+        wait_for("VPN активен", allow_system_dialogs=True)
+        before = tun_bytes()
+        fetch_fixture(port)
+        after = tun_bytes()
+        assert after[0] - before[0] >= len(BODY), (title, before, after)
+        tap(wait_for("Отключить"))
+        wait_for("Отключено")
+        current = title
+        print("Profile lifecycle and TCP forwarding passed:", title, flush=True)
+    tap(wait_for(current))
+    tap(wait_for("ALT · Разбиение TCP"))
+
+
 def host(*args, input_text=None):
     return subprocess.check_output(args, input=input_text, text=True, timeout=15).strip()
 
@@ -254,6 +274,7 @@ if __name__ == "__main__":
         threading.Thread(target=fixture.serve_forever, daemon=True).start()
         try:
             smoke(sys.argv[1], fixture.server_port)
+            smoke_new_profiles(fixture.server_port)
         finally:
             fixture.shutdown()
     smoke_wireguard()
