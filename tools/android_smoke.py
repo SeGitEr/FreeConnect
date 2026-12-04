@@ -175,7 +175,7 @@ def import_wireguard():
         tap(wait_for("Downloads"))
     tap(wait_for(WIREGUARD_FILE))
     wait_for("Импорт WireGuard")
-    tap(wait_for("Закрыть"))
+    tap(wait_for("ЗАКРЫТЬ"))
 
 
 def smoke_wireguard():
