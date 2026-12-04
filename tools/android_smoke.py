@@ -186,14 +186,12 @@ def smoke_wireguard():
         server_public, client_public = (
             host("wg", "pubkey", input_text=key + "\n") for key in (server_key, client_key)
         )
-        key_file = path / "server.key"
-        key_file.touch(mode=0o600)
-        key_file.write_text(server_key + "\n")
         host("sudo", "ip", "link", "add", WIREGUARD_NAME, "type", "wireguard")
         try:
             host("sudo", "ip", "addr", "add", WIREGUARD_HOST + "/30", "dev", WIREGUARD_NAME)
-            host("sudo", "wg", "set", WIREGUARD_NAME, "private-key", str(key_file),
-                 "peer", client_public, "allowed-ips", WIREGUARD_CLIENT + "/32")
+            host("sudo", "wg", "set", WIREGUARD_NAME, "private-key", "/dev/stdin",
+                 "peer", client_public, "allowed-ips", WIREGUARD_CLIENT + "/32",
+                 input_text=server_key + "\n")
             host("sudo", "ip", "link", "set", WIREGUARD_NAME, "up")
             port = int(host("sudo", "wg", "show", WIREGUARD_NAME, "listen-port"))
             assert port > 0
