@@ -189,9 +189,17 @@ def smoke_wireguard():
         host("sudo", "ip", "link", "add", WIREGUARD_NAME, "type", "wireguard")
         try:
             host("sudo", "ip", "addr", "add", WIREGUARD_HOST + "/30", "dev", WIREGUARD_NAME)
-            host("sudo", "wg", "set", WIREGUARD_NAME, "private-key", "/dev/stdin",
-                 "peer", client_public, "allowed-ips", WIREGUARD_CLIENT + "/32",
-                 input_text=server_key + "\n")
+            # Ubuntu confines wg's file access to the WireGuard configuration directory.
+            host("sudo", "mkdir", "-p", "/etc/wireguard")
+            server_config = host("sudo", "mktemp", "/etc/wireguard/freeconnect-ci-XXXXXXXX.conf")
+            try:
+                host("sudo", "tee", server_config, input_text=(
+                    f"[Interface]\nPrivateKey = {server_key}\n"
+                    f"\n[Peer]\nPublicKey = {client_public}\nAllowedIPs = {WIREGUARD_CLIENT}/32\n"
+                ))
+                host("sudo", "wg", "setconf", WIREGUARD_NAME, server_config)
+            finally:
+                host("sudo", "rm", "-f", server_config)
             host("sudo", "ip", "link", "set", WIREGUARD_NAME, "up")
             port = int(host("sudo", "wg", "show", WIREGUARD_NAME, "listen-port"))
             assert port > 0
