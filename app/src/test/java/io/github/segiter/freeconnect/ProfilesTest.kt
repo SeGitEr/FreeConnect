@@ -7,10 +7,29 @@ import org.junit.Test
 
 class ProfilesTest {
     @Test
+    fun autoPrioritizesAlt12AndAlt11BeforeLegacyPresets() {
+        assertEquals(
+            listOf(
+                Strategy(AndroidPreset.ALT12),
+                Strategy(AndroidPreset.ALT11),
+                Strategy(AndroidPreset.ALT_TCP),
+                Strategy(AndroidPreset.ALT_TLS)
+            ),
+            StrategyOrder.candidates(null, null).take(4)
+        )
+    }
+
+    @Test
     fun lastSuccessfulPrecedesBuiltInsWithoutRepeating() {
         val known = Strategy(AndroidPreset.FAKE_TLS)
         assertEquals(
-            listOf(known, Strategy(AndroidPreset.ALT_TCP), Strategy(AndroidPreset.ALT_TLS)),
+            listOf(
+                known,
+                Strategy(AndroidPreset.ALT12),
+                Strategy(AndroidPreset.ALT11),
+                Strategy(AndroidPreset.ALT_TCP),
+                Strategy(AndroidPreset.ALT_TLS)
+            ),
             StrategyOrder.candidates(known, null)
         )
     }
@@ -29,8 +48,14 @@ class ProfilesTest {
         val best = Strategy(AndroidPreset.ALT_TLS)
         val partial = Strategy(AndroidPreset.FAKE_TLS)
         assertEquals(
-            listOf(best, partial, Strategy(AndroidPreset.ALT_TCP)),
-            StrategyOrder.candidates(best, null, partial)
+            listOf(
+                best,
+                partial,
+                Strategy(AndroidPreset.ALT12),
+                Strategy(AndroidPreset.ALT11),
+                Strategy(AndroidPreset.ALT_TCP)
+            ),
+            StrategyOrder.candidates(best, null, partial).take(5)
         )
     }
 
