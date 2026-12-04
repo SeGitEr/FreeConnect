@@ -3,10 +3,12 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
 
 #include "params.h"
 #include "packets.h"
 #include "proxy.h"
+#include "fc_templates.h"
 
 #include <hev-task-system.h>
 #include <lwip/init.h>
@@ -19,6 +21,7 @@
 extern int NOT_EXIT;
 extern int get_default_ttl(void);
 extern void clear_params(void);
+extern struct mphdr *parse_hosts(char *buffer, size_t size);
 
 static struct params proxy_defaults;
 static pthread_mutex_t tunnel_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -32,43 +35,295 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved)
     return JNI_VERSION_1_6;
 }
 
+static int base64_digit(char c)
+{
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+static unsigned char *decode_base64(const char *source, size_t *decoded_size)
+{
+    size_t length = strlen(source);
+    if (!length || (length % 4) != 0)
+        return NULL;
+
+    size_t capacity = (length / 4) * 3;
+    if (source[length - 1] == '=') capacity--;
+    if (length > 1 && source[length - 2] == '=') capacity--;
+
+    unsigned char *decoded = malloc(capacity ? capacity : 1);
+    if (!decoded)
+        return NULL;
+
+    uint32_t accumulator = 0;
+    int bits = -8;
+    size_t written = 0;
+    for (size_t i = 0; i < length; i++) {
+        if (source[i] == '=')
+            break;
+        int digit = base64_digit(source[i]);
+        if (digit < 0) {
+            free(decoded);
+            return NULL;
+        }
+        accumulator = (accumulator << 6) | (uint32_t)digit;
+        bits += 6;
+        if (bits >= 0) {
+            decoded[written++] = (unsigned char)((accumulator >> bits) & 0xff);
+            bits -= 8;
+        }
+    }
+
+    if (written != capacity) {
+        free(decoded);
+        return NULL;
+    }
+    *decoded_size = written;
+    return decoded;
+}
+
+static int set_fake_payload(struct desync_params *profile, const char *encoded)
+{
+    size_t size = 0;
+    unsigned char *payload = decode_base64(encoded, &size);
+    if (!payload || !size)
+        return -1;
+    profile->fake_data.data = (char *)payload;
+    profile->fake_data.size = (ssize_t)size;
+    return 0;
+}
+
+static int set_host_filter(struct desync_params *profile, const char *domains)
+{
+    profile->file_ptr = strdup(domains);
+    if (!profile->file_ptr)
+        return -1;
+    profile->file_size = (ssize_t)strlen(profile->file_ptr);
+    profile->hosts = parse_hosts(profile->file_ptr, (size_t)profile->file_size);
+    return profile->hosts ? 0 : -1;
+}
+
+static int set_tcp_rule(
+    struct desync_params *profile,
+    uint16_t first_port,
+    uint16_t last_port,
+    const char *domains,
+    const char *fake_payload,
+    long first_position,
+    long split_delta)
+{
+    profile->proto = IS_HTTPS;
+    profile->pf[0] = htons(first_port);
+    profile->pf[1] = htons(last_port);
+    profile->ttl = 8;
+
+    if (set_host_filter(profile, domains) < 0)
+        return -1;
+
+    profile->parts = calloc(2, sizeof(*profile->parts));
+    if (!profile->parts)
+        return -1;
+    profile->parts_n = 2;
+    profile->parts[0] = (struct part){
+        .m = DESYNC_FAKE,
+        .flag = OFFSET_SNI,
+        .pos = first_position,
+    };
+    profile->parts[1] = (struct part){
+        .m = DESYNC_SPLIT,
+        .flag = OFFSET_SNI,
+        .pos = first_position + split_delta,
+    };
+    return set_fake_payload(profile, fake_payload);
+}
+
+static int set_udp_rule(
+    struct desync_params *profile,
+    uint16_t first_port,
+    uint16_t last_port,
+    int repeats,
+    const char *fake_payload)
+{
+    profile->proto = IS_UDP;
+    profile->pf[0] = htons(first_port);
+    profile->pf[1] = htons(last_port);
+    profile->ttl = 8;
+    profile->udp_fake_count = repeats;
+    return set_fake_payload(profile, fake_payload);
+}
+
+/*
+ * Android approximation of Flowseal ALT11/ALT12.
+ *
+ * The Windows rules use WinDivert packet manipulation, timestamp fooling,
+ * sequence overlap and L7 Discord/STUN classification. ByeDPI operates on
+ * SOCKS streams and cannot reproduce those WinDivert-only operations exactly.
+ * These rules retain the source payloads, host filters, port groups and UDP
+ * fake counts where the Android engine has a corresponding capability.
+ */
+static int configure_alt_profile(int mode, int position)
+{
+    static const char google_domains[] =
+        "yt3.ggpht.com\n"
+        "yt4.ggpht.com\n"
+        "yt3.googleusercontent.com\n"
+        "googlevideo.com\n"
+        "jnn-pa.googleapis.com\n"
+        "wide-youtube.l.google.com\n"
+        "youtube-nocookie.com\n"
+        "youtube-ui.l.google.com\n"
+        "youtube.com\n"
+        "youtubeembeddedplayer.googleapis.com\n"
+        "youtubekids.com\n"
+        "youtube.googleapis.com\n"
+        "youtubei.googleapis.com\n"
+        "youtu.be\n"
+        "yt-video-upload.l.google.com\n"
+        "ytimg.com\n"
+        "ytimg.l.google.com\n"
+        "play.google.com\n"
+        "google.ru";
+
+    static const char general_domains[] =
+        "cloudflare-ech.com\n"
+        "encryptedsni.com\n"
+        "cloudflareaccess.com\n"
+        "cloudflareapps.com\n"
+        "cloudflarebolt.com\n"
+        "cloudflareclient.com\n"
+        "cloudflareinsights.com\n"
+        "cloudflareok.com\n"
+        "cloudflarepartners.com\n"
+        "cloudflareportal.com\n"
+        "cloudflarepreview.com\n"
+        "cloudflareresolve.com\n"
+        "cloudflaressl.com\n"
+        "cloudflarestatus.com\n"
+        "cloudflarestorage.com\n"
+        "cloudflarestream.com\n"
+        "cloudflaretest.com\n"
+        "cloudfront.net\n"
+        "dis.gd\n"
+        "discord-attachments-uploads-prd.storage.googleapis.com\n"
+        "discord.app\n"
+        "discord.co\n"
+        "discord.com\n"
+        "discord.design\n"
+        "discord.dev\n"
+        "discord.gift\n"
+        "discord.gifts\n"
+        "discord.gg\n"
+        "discord.media\n"
+        "discord.new\n"
+        "discord.store\n"
+        "discord.status\n"
+        "discord-activities.com\n"
+        "discordactivities.com\n"
+        "discordapp.com\n"
+        "discordapp.net\n"
+        "discordcdn.com\n"
+        "discordmerch.com\n"
+        "discordpartygames.com\n"
+        "discordsays.com\n"
+        "discordsez.com\n"
+        "discordstatus.com\n"
+        "telegram.org\n"
+        "telegram.me\n"
+        "t.me\n"
+        "web.telegram.org\n"
+        "api.telegram.org\n"
+        "telegra.ph\n"
+        "telesco.pe";
+
+    static const char discord_media[] = "discord.media";
+
+    const int is_alt11 = (mode == 4);
+    const long base_position = position > 480 ? 480 : position;
+    const long split_delta = is_alt11 ? 8 : 32;
+    const int discord_repeats = is_alt11 ? 6 : 3;
+
+    const int rule_count = 7;
+    params.dp = calloc((size_t)rule_count, sizeof(*params.dp));
+    if (!params.dp)
+        return -1;
+    params.dp_count = rule_count;
+
+    if (set_tcp_rule(&params.dp[0], 443, 443, google_domains,
+                     FC_TLS_GOOGLE_B64, base_position, split_delta) < 0)
+        return -1;
+
+    if (set_tcp_rule(&params.dp[1], 80, 443, general_domains,
+                     FC_TLS_MAX_B64, base_position, 8) < 0)
+        return -1;
+
+    if (set_tcp_rule(&params.dp[2], 2053, 8443, discord_media,
+                     FC_TLS_GOOGLE_B64, base_position, 8) < 0)
+        return -1;
+
+    if (set_udp_rule(&params.dp[3], 443, 443, 11, FC_QUIC_GOOGLE_B64) < 0)
+        return -1;
+
+    if (set_udp_rule(&params.dp[4], 19294, 19344, discord_repeats,
+                     is_alt11 ? FC_QUIC_DISCORD_B64 : FC_STUN_B64) < 0)
+        return -1;
+
+    if (set_udp_rule(&params.dp[5], 50000, 50100, discord_repeats,
+                     FC_QUIC_DISCORD_B64) < 0)
+        return -1;
+
+    /* dp[6] is the unmodified fallback for all other TCP and UDP traffic. */
+    return 0;
+}
+
 JNIEXPORT jlong JNICALL
 Java_io_github_segiter_freeconnect_NativeEngine_openProxy(
     JNIEnv *env, jobject self, jint mode, jint position)
 {
     (void)env;
     (void)self;
-    if (mode < 0 || mode > 3 || position < 1 || position > 512)
+    if (mode < 0 || mode > 5 || position < 1 || position > 512)
         return -1;
 
     params = proxy_defaults;
     params.def_ttl = get_default_ttl();
     params.mempool = mem_pool(0);
-    params.dp = calloc(2, sizeof(*params.dp));
-    params.dp_count = 2;
-    if (!params.mempool || !params.dp || params.def_ttl < 1)
+    if (!params.mempool || params.def_ttl < 1)
         goto error;
 
-    struct desync_params *profile = params.dp;
-    profile->proto = IS_HTTPS;
-    profile->pf[0] = profile->pf[1] = htons(443);
-    profile->ttl = 8;
-    if (mode == 1) {
-        profile->tlsrec = calloc(1, sizeof(*profile->tlsrec));
-        if (!profile->tlsrec)
+    if (mode == 4 || mode == 5) {
+        if (configure_alt_profile(mode, position) < 0)
             goto error;
-        profile->tlsrec_n = 1;
-        profile->tlsrec[0] = (struct part){ .flag = OFFSET_SNI, .pos = position };
     } else {
-        profile->parts = calloc(1, sizeof(*profile->parts));
-        if (!profile->parts)
+        params.dp = calloc(2, sizeof(*params.dp));
+        params.dp_count = 2;
+        if (!params.dp)
             goto error;
-        profile->parts_n = 1;
-        profile->parts[0] = (struct part){
-            .m = mode == 2 ? DESYNC_FAKE : DESYNC_SPLIT,
-            .flag = mode == 3 ? 0 : OFFSET_SNI,
-            .pos = position,
-        };
+
+        struct desync_params *profile = params.dp;
+        profile->proto = IS_HTTPS;
+        profile->pf[0] = profile->pf[1] = htons(443);
+        profile->ttl = 8;
+        if (mode == 1) {
+            profile->tlsrec = calloc(1, sizeof(*profile->tlsrec));
+            if (!profile->tlsrec)
+                goto error;
+            profile->tlsrec_n = 1;
+            profile->tlsrec[0] = (struct part){ .flag = OFFSET_SNI, .pos = position };
+        } else {
+            profile->parts = calloc(1, sizeof(*profile->parts));
+            if (!profile->parts)
+                goto error;
+            profile->parts_n = 1;
+            profile->parts[0] = (struct part){
+                .m = mode == 2 ? DESYNC_FAKE : DESYNC_SPLIT,
+                .flag = mode == 3 ? 0 : OFFSET_SNI,
+                .pos = position,
+            };
+        }
     }
 
     struct sockaddr_ina address = {
