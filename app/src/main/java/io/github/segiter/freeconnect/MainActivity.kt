@@ -29,6 +29,7 @@ import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
     private val profiles by lazy { Profiles(this) }
+    private val wireGuardProfile by lazy { WireGuardProfile(this) }
     private val connectivity by lazy { getSystemService(ConnectivityManager::class.java) }
     private val directChecks = Executors.newSingleThreadExecutor()
     private var directBusy = false
@@ -128,7 +129,7 @@ class MainActivity : Activity() {
         val profile = card("Стратегия")
         profileButton = action("") { pickProfile() }
         profile.addView(profileButton, blockParams(6))
-        profile.addView(action("Импорт Zapret") { openImport() }, blockParams(4))
+        profile.addView(action("Импорт профиля") { pickImportFormat() }, blockParams(4))
         page.addView(profile, blockParams(14))
 
         val services = card("Проверка HTTPS")
@@ -153,7 +154,11 @@ class MainActivity : Activity() {
         if (isDestroyed) return
         val current = Runtime.state
         val currentNetwork = readNetwork(this)
-        val network = if (current.phase == Phase.ACTIVE) current.network else currentNetwork.kind
+        val network = if (current.phase == Phase.ACTIVE && !current.wireGuard) {
+            current.network
+        } else {
+            currentNetwork.kind
+        }
         networkLabel.text = network.title
         stateLabel.text = when (current.phase) {
             Phase.OFF -> "Отключено"
@@ -164,7 +169,12 @@ class MainActivity : Activity() {
         }
         stateLabel.setTextColor(if (current.phase == Phase.ACTIVE) palette.accent
             else if (current.phase == Phase.ERROR) palette.warning else palette.text)
-        detailLabel.text = current.error ?: current.strategy?.title ?: "Локальное подключение"
+        detailLabel.text = current.error ?: when {
+            current.wireGuard && current.wireGuardHandshake == true -> "WireGuard · сервер ответил"
+            current.wireGuard && current.phase == Phase.ACTIVE -> "WireGuard · ожидаем ответ сервера"
+            current.wireGuard || profiles.wireGuardSelected -> "WireGuard"
+            else -> current.strategy?.title ?: "Локальное подключение"
+        }
         power.text = when (current.phase) {
             Phase.ACTIVE, Phase.STARTING -> "Отключить"
             Phase.STOPPING -> "Отключаем…"
@@ -174,14 +184,17 @@ class MainActivity : Activity() {
 
         val preset = profiles.selected(network)
         val saved = profiles.lastSuccessful(network)
-        profileButton.text = preset?.title ?: if (saved == null) "Автоматически"
-            else "Авто · ${saved.title}"
+        profileButton.text = if (profiles.wireGuardSelected) {
+            "WireGuard"
+        } else {
+            preset?.title ?: if (saved == null) "Автоматически" else "Авто · ${saved.title}"
+        }
         profileButton.isEnabled = network != NetworkKind.OFFLINE && current.phase != Phase.STOPPING
         val results = if (current.phase == Phase.ACTIVE || current.phase == Phase.ERROR) current.probes
             else if (directNetwork == currentNetwork.connection && current.phase == Phase.OFF) directResults
             else emptyMap()
         probeCaption.text = if (current.phase == Phase.ACTIVE || current.phase == Phase.STARTING) {
-            "Через локальный прокси"
+            if (current.wireGuard) "Через WireGuard" else "Через локальный прокси"
         } else {
             "Веб-доступность сервисов"
         }
@@ -200,7 +213,8 @@ class MainActivity : Activity() {
                 else -> palette.warning
             })
         }
-        checkButton.isEnabled = !current.checking && !directBusy && network != NetworkKind.OFFLINE &&
+        checkButton.isEnabled = !current.checking && !directBusy &&
+            (network != NetworkKind.OFFLINE || current.wireGuard && current.phase == Phase.ACTIVE) &&
             current.phase != Phase.STARTING && current.phase != Phase.STOPPING
         checkButton.text = if (current.checking || directBusy) "Проверяем…" else "Проверить"
     }
@@ -245,10 +259,14 @@ class MainActivity : Activity() {
         val presets = listOf(null) + AndroidPreset.entries.filter {
             it != AndroidPreset.IMPORTED || profiles.imported() != null
         }
-        val labels = presets.map { it?.title ?: "Автоматически" }.toTypedArray()
+        val labels = presets.map { it?.title ?: "Автоматически" }.toMutableList()
+        val remote = if (wireGuardProfile.exists()) labels.size else -1
+        if (remote >= 0) labels.add("WireGuard")
+        val selected = if (profiles.wireGuardSelected) remote else presets.indexOf(profiles.selected(kind))
         AlertDialog.Builder(this).setTitle("Стратегия · ${kind.title}")
-            .setSingleChoiceItems(labels, presets.indexOf(profiles.selected(kind))) { dialog, index ->
-                profiles.rememberMode(kind, presets[index])
+            .setSingleChoiceItems(labels.toTypedArray(), selected) { dialog, index ->
+                profiles.wireGuardSelected = index == remote
+                if (index != remote) profiles.rememberMode(kind, presets[index])
                 dialog.dismiss()
                 if (Runtime.state.phase in listOf(Phase.ACTIVE, Phase.STARTING)) {
                     service(FreeConnectService.RECONFIGURE)
@@ -282,10 +300,19 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun openImport() {
+    private fun pickImportFormat() {
+        AlertDialog.Builder(this).setTitle("Импорт профиля")
+            .setItems(arrayOf("Zapret (.bat или .txt)", "WireGuard (.conf)")) { _, index ->
+                openImport(if (index == 0) importRequest else wireGuardImportRequest)
+            }
+            .setNegativeButton("Отмена", null)
+            .show()
+    }
+
+    private fun openImport(code: Int) {
         startActivityForResult(
             Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"),
-            importRequest
+            code
         )
     }
 
@@ -302,6 +329,29 @@ class MainActivity : Activity() {
                     contentResolver.openInputStream(uri)?.use(ZapretImport::read)
                 }.getOrNull()
                 runOnUiThread { if (!isDestroyed) showImportResult(result) }
+            }
+        }
+        if (requestCode == wireGuardImportRequest && resultCode == RESULT_OK) {
+            val uri = data?.data ?: return
+            directChecks.execute {
+                val imported = runCatching {
+                    val input = contentResolver.openInputStream(uri) ?: return@runCatching false
+                    input.use(wireGuardProfile::import)
+                    true
+                }.getOrDefault(false)
+                runOnUiThread {
+                    if (!isDestroyed) {
+                        if (imported) Runtime.record("Профиль WireGuard сохранён")
+                        val message = if (imported) {
+                            "Выбери WireGuard в списке стратегий и нажми «Включить»."
+                        } else {
+                            "Выбери действительный клиентский файл WireGuard (.conf) размером до 64 КБ."
+                        }
+                        AlertDialog.Builder(this).setTitle("Импорт WireGuard")
+                            .setMessage(message).setPositiveButton("Закрыть", null).show()
+                        render()
+                    }
+                }
             }
         }
     }
@@ -401,6 +451,7 @@ class MainActivity : Activity() {
         const val vpnRequest = 100
         const val importRequest = 101
         const val notificationRequest = 102
+        const val wireGuardImportRequest = 103
         var notificationRequested = false
     }
 }

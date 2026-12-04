@@ -22,7 +22,7 @@ enum class ServiceTarget(val label: String, val host: String, val path: String) 
 }
 
 enum class ProbeStage(val label: String) {
-    DNS("DNS"), TCP("TCP"), PROXY("Прокси"), SOCKS("SOCKS5"),
+    DNS("DNS"), ROUTE("Маршрут"), TCP("TCP"), PROXY("Прокси"), SOCKS("SOCKS5"),
     UPSTREAM("TCP через прокси"), TLS("TLS"), HTTP("HTTP"), CHECK("Проверка")
 }
 
@@ -64,12 +64,16 @@ object NetworkProbes {
         var stage = ProbeStage.DNS
     }
 
-    fun all(network: Network, port: Int?): Map<ServiceTarget, ProbeResult> {
+    fun all(
+        network: Network,
+        port: Int?,
+        routed: (InetAddress) -> Boolean = { true }
+    ): Map<ServiceTarget, ProbeResult> {
         val workers = Executors.newFixedThreadPool(ServiceTarget.entries.size)
         return try {
             val targets = ServiceTarget.entries.associateWith { Progress() }
             val jobs = workers.invokeAll(
-                targets.map { (target, progress) -> Callable { check(target, network, port, progress) } },
+                targets.map { (target, progress) -> Callable { check(target, network, port, progress, routed) } },
                 totalTimeout,
                 TimeUnit.SECONDS
             )
@@ -90,13 +94,21 @@ object NetworkProbes {
         return "HTTPS $count/${ServiceTarget.entries.size} · $points"
     }
 
-    private fun check(target: ServiceTarget, network: Network, port: Int?, progress: Progress): ProbeResult {
-        val addresses = try {
+    private fun check(
+        target: ServiceTarget,
+        network: Network,
+        port: Int?,
+        progress: Progress,
+        routed: (InetAddress) -> Boolean
+    ): ProbeResult {
+        val resolved = try {
             network.getAllByName(target.host).toList().distinct()
         } catch (_: IOException) {
             return ProbeResult.Failure(ProbeStage.DNS)
         }
-        val first = addresses.firstOrNull() ?: return ProbeResult.Failure(ProbeStage.DNS)
+        if (resolved.isEmpty()) return ProbeResult.Failure(ProbeStage.DNS)
+        val addresses = resolved.filter(routed)
+        val first = addresses.firstOrNull() ?: return ProbeResult.Failure(ProbeStage.ROUTE)
         val alternateFamily = addresses.firstOrNull { it.javaClass != first.javaClass }
         val candidates = (listOfNotNull(first, alternateFamily) + addresses).distinct().take(3)
         var failure: ProbeResult.Failure? = null

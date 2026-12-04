@@ -1,12 +1,18 @@
-# FreeConnect 1.0.2
+# FreeConnect 1.1.0
 
-FreeConnect запускает локальный сетевой сервис на Android 8 и новее. Root и удалённый VPN-сервер для работы сервиса не требуются. Android запрашивает системное разрешение VPN и показывает значок подключения.
+FreeConnect запускает локальный сетевой сервис на Android 8 и новее. Локальный режим работает без root и удалённого сервера. Для режима WireGuard нужен доступный сервер и клиентский файл `.conf`. Android запрашивает системное разрешение VPN и показывает значок подключения.
 
 ## APK
 
-В [GitHub Actions](https://github.com/SeGitEr/FreeConnect/actions/workflows/android.yml) открой успешную сборку нужного коммита и скачай артефакт FreeConnect. В архиве находятся `FreeConnect-1.0.2-debug.apk` и контрольная сумма SHA-256. Это тестовая сборка с debug-подписью.
+В [GitHub Actions](https://github.com/SeGitEr/FreeConnect/actions/workflows/android.yml) открой успешную сборку нужного коммита и скачай артефакт FreeConnect. В архиве находятся `FreeConnect-1.1.0-debug.apk` и контрольная сумма SHA-256. Это тестовая сборка с debug-подписью.
 
-На телефоне распакуй артефакт, открой APK и разреши установку из того приложения, которым открываешь файл. При первом запуске FreeConnect нажми «Включить» и подтверди запрос Android на VPN. Для установки с компьютера можно использовать `adb install -r FreeConnect-1.0.2-debug.apk`.
+На телефоне распакуй артефакт, открой APK и разреши установку из того приложения, которым открываешь файл. При первом запуске FreeConnect нажми «Включить» и подтверди запрос Android на VPN. Для установки с компьютера можно использовать `adb install -r FreeConnect-1.1.0-debug.apk`.
+
+## WireGuard
+
+В FreeConnect выбери «Импорт профиля» → «WireGuard (.conf)» и открой клиентский файл, выданный твоим сервером. Затем выбери «WireGuard» в списке стратегий и нажми «Включить». Состояние «WireGuard · сервер ответил» показывает, что приложение получило свежий ответ от узла. HTTPS-проверки используют маршруты выбранного профиля.
+
+Конфигурация хранится в закрытом каталоге приложения. Сохраняй клиентский файл как секрет, так как он содержит закрытый ключ.
 
 ## Проверка на телефоне
 
@@ -26,6 +32,6 @@ git submodule update --init --recursive
 ./gradlew testDebugUnitTest lintDebug assembleDebug
 ```
 
-Локальный APK находится в `app/build/outputs/apk/debug/app-debug.apk`. Нативные зависимости закреплены на конкретных коммитах. Их лицензии включены в APK в `assets/licenses`.
+Локальный APK находится в `app/build/outputs/apk/debug/app-debug.apk`. Нативные зависимости закреплены на конкретных коммитах. Их лицензии включены в APK в `assets/licenses`. Сборка для Android использует [WireGuard Android](https://github.com/WireGuard/wireguard-android) и [wireguard-go](https://github.com/WireGuard/wireguard-go).
 
 [Архитектура и совместимость импорта](docs/architecture.md)

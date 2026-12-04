@@ -40,6 +40,10 @@ object StrategyOrder {
 class Profiles(context: Context) {
     private val preferences = context.getSharedPreferences("network_profiles", Context.MODE_PRIVATE)
 
+    var wireGuardSelected: Boolean
+        get() = preferences.getBoolean("wireguard_selected", false)
+        set(value) { preferences.edit().putBoolean("wireguard_selected", value).apply() }
+
     var importedPosition: Int?
         get() = preferences.getInt("imported_position", 0).takeIf { it in 1..512 }
         set(value) {

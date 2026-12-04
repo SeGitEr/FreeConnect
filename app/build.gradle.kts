@@ -14,8 +14,8 @@ android {
         applicationId = "io.github.segiter.freeconnect"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.0.2"
+        versionCode = 4
+        versionName = "1.1.0"
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
         }
@@ -25,6 +25,10 @@ android {
         ndkBuild {
             path = file("src/main/jni/Android.mk")
         }
+    }
+
+    packaging {
+        jniLibs.excludes += setOf("**/libwg-quick.so", "**/libwg.so")
     }
 
     compileOptions {
@@ -40,5 +44,6 @@ kotlin {
 }
 
 dependencies {
+    implementation("com.wireguard.android:tunnel:1.0.20260102")
     testImplementation("junit:junit:4.13.2")
 }

@@ -36,11 +36,11 @@ jobs:
           APK=app/build/outputs/apk/debug/app-debug.apk
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$APK"
           mkdir -p dist
-          cp "$APK" dist/FreeConnect-1.0.2-debug.apk
-          (cd dist && sha256sum FreeConnect-1.0.2-debug.apk > SHA256SUMS)
+          cp "$APK" dist/FreeConnect-1.1.0-debug.apk
+          (cd dist && sha256sum FreeConnect-1.1.0-debug.apk > SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
-          name: FreeConnect-1.0.2-${{ github.sha }}
+          name: FreeConnect-1.1.0-${{ github.sha }}
           path: dist/
           if-no-files-found: error
 
@@ -52,14 +52,20 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: FreeConnect-1.0.2-${{ github.sha }}
+          name: FreeConnect-1.1.0-${{ github.sha }}
           path: dist/
       - name: Enable KVM access for the emulator
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: Install APK and verify VPN start and stop
+      - name: Install tools for the test WireGuard peer
+        run: |
+          if ! command -v wg >/dev/null; then
+            sudo apt-get -q update
+            sudo apt-get -qy install --no-install-recommends wireguard-tools
+          fi
+      - name: Verify the local VPN and WireGuard traffic
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
@@ -68,4 +74,4 @@ jobs:
           profile: pixel_2
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -no-audio -no-boot-anim
-          script: python3 tools/android_smoke.py dist/FreeConnect-1.0.2-debug.apk
+          script: python3 tools/android_smoke.py dist/FreeConnect-1.1.0-debug.apk

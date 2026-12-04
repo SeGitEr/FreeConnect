@@ -12,7 +12,9 @@ data class ConnectionState(
     val strategy: Strategy? = null,
     val checking: Boolean = false,
     val probes: Map<ServiceTarget, ProbeResult> = emptyMap(),
-    val error: String? = null
+    val error: String? = null,
+    val wireGuard: Boolean = false,
+    val wireGuardHandshake: Boolean? = null
 )
 
 object Runtime {

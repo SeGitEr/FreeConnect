@@ -21,6 +21,7 @@ class FreeConnectService : VpnService() {
     private val main = Handler(Looper.getMainLooper())
     private val generation = AtomicInteger()
     private val profiles by lazy { Profiles(this) }
+    private val wireGuardProfile by lazy { WireGuardProfile(this) }
     private val connectivity by lazy { getSystemService(ConnectivityManager::class.java) }
     private var wanted = false
     private var listening = false
@@ -28,6 +29,7 @@ class FreeConnectService : VpnService() {
 
     // Accessed only by the command executor.
     private var session: Session? = null
+    private var wireGuardSession: WireGuardConnection? = null
 
     private data class Session(
         val network: NetworkKind,
@@ -91,6 +93,9 @@ class FreeConnectService : VpnService() {
     private fun updateNetwork() {
         if (!wanted) return
         val network = readNetwork(this)
+        val wireGuard = profiles.wireGuardSelected
+        // WireGuard's protected sockets follow changes to the underlying network.
+        if (wireGuard && observedNetwork?.connection != null) return
         if (network == observedNetwork) return
         observedNetwork = network
 
@@ -98,13 +103,17 @@ class FreeConnectService : VpnService() {
         val starting = ConnectionState(
             phase = Phase.STARTING,
             network = network.kind,
-            error = if (network.connection == null) "Ожидаем доступную сеть" else null
+            error = if (network.connection == null) "Ожидаем доступную сеть" else null,
+            wireGuard = wireGuard
         )
         Runtime.publish(starting)
         commands.execute {
             if (token == generation.get()) {
                 closeSession()
-                if (network.connection != null) startSession(token, network, starting)
+                if (network.connection != null) {
+                    if (wireGuard) startWireGuard(token, starting)
+                    else startSession(token, network, starting)
+                }
             }
         }
     }
@@ -225,6 +234,66 @@ class FreeConnectService : VpnService() {
         }
     }
 
+    private fun startWireGuard(token: Int, starting: ConnectionState) {
+        Runtime.record("Подключение WireGuard · ${starting.network.title}")
+        try {
+            val config = wireGuardProfile.load()
+            if (config == null) {
+                fail(token, starting, "Импортируй профиль WireGuard (.conf)")
+                return
+            }
+            val connection = WireGuardConnection(this) { ended ->
+                commands.execute {
+                    if (wireGuardSession === ended) {
+                        fail(token, starting, "Система остановила WireGuard")
+                    }
+                }
+            }
+            wireGuardSession = connection
+            connection.start(config)
+            if (token != generation.get()) return
+            val active = starting.copy(phase = Phase.ACTIVE, checking = true)
+            publish(token, active)
+            Runtime.record("Туннель WireGuard запущен")
+            checkWireGuard(token, active, connection)
+        } catch (_: Exception) {
+            fail(token, starting, "Не удалось запустить WireGuard. Проверь профиль и разрешение VPN.")
+        } catch (_: LinkageError) {
+            fail(token, starting, "Движок WireGuard недоступен на этом устройстве")
+        }
+    }
+
+    private fun activeVpnNetwork(): Network? = connectivity.activeNetwork?.takeIf { network ->
+        connectivity.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+    }
+
+    private fun checkWireGuard(token: Int, current: ConnectionState, active: WireGuardConnection) {
+        var network = activeVpnNetwork()
+        repeat(10) {
+            if (token != generation.get()) return
+            if (network == null) {
+                Thread.sleep(100)
+                network = activeVpnNetwork()
+            }
+        }
+        val connection = network
+        val routes = connection?.let { connectivity.getLinkProperties(it)?.routes }.orEmpty()
+        val results = if (connection != null && routes.isNotEmpty()) {
+            NetworkProbes.all(connection, null) { address -> routes.any { it.matches(address) } }
+        } else {
+            emptyMap()
+        }
+        if (token != generation.get()) return
+        val handshake = active.hasRecentHandshake()
+        val status = if (handshake) "Сервер WireGuard ответил" else "Ожидаем ответ сервера WireGuard"
+        Runtime.record(status)
+        if (results.isNotEmpty()) Runtime.record("Через WireGuard · ${NetworkProbes.summary(results)}")
+        val error = if (results.isEmpty()) "Профиль WireGuard не направляет FreeConnect через туннель" else null
+        publish(token, current.copy(
+            checking = false, probes = results, wireGuardHandshake = handshake, error = error
+        ))
+    }
+
     private fun newRelay(token: Int, strategy: Strategy) = Relay(strategy) { ended ->
         commands.execute {
             if (session?.relay === ended) fail(token, Runtime.state, "Локальный прокси остановился")
@@ -258,8 +327,17 @@ class FreeConnectService : VpnService() {
         val token = generation.get()
         Runtime.publish(current.copy(checking = true))
         commands.execute {
-            val active = session
-            if (token == generation.get() && active != null) checkSession(token, current, active)
+            if (token != generation.get()) return@execute
+            val remote = wireGuardSession
+            if (remote != null) {
+                try {
+                    checkWireGuard(token, current, remote)
+                } catch (_: Exception) {
+                    publish(token, current.copy(checking = false, error = "Проверка WireGuard прервана"))
+                }
+            } else {
+                session?.let { checkSession(token, current, it) }
+            }
         }
     }
 
@@ -278,7 +356,7 @@ class FreeConnectService : VpnService() {
         val notification = Notification.Builder(this, channel)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle("FreeConnect")
-            .setContentText("Локальная обработка подключения")
+            .setContentText("VPN-подключение")
             .setContentIntent(openApp())
             .setOngoing(true)
             .addAction(Notification.Action.Builder(null, "Отключить", stop).build())
@@ -333,6 +411,12 @@ class FreeConnectService : VpnService() {
     }
 
     private fun closeSession() {
+        val remote = wireGuardSession
+        wireGuardSession = null
+        if (remote != null) {
+            runCatching { remote.close() }
+                .onFailure { Runtime.record("Ошибка остановки службы WireGuard") }
+        }
         val active = session ?: return
         session = null
         active.tunnel.requestStop()

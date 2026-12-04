@@ -4,15 +4,22 @@ import re
 import shlex
 import socket
 import subprocess
+import socketserver
+import tempfile
 import sys
 import time
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 import xml.etree.ElementTree as ET
 
 PACKAGE = "io.github.segiter.freeconnect"
 WINDOW_DUMP = "/data/local/tmp/freeconnect-ui.xml"
 BODY = b"FreeConnect tunnel test\n" + b"x" * 32768
+WIREGUARD_NAME = "fc-wg-test"
+WIREGUARD_HOST = "198.18.39.1"
+WIREGUARD_CLIENT = "198.18.39.2"
+WIREGUARD_FILE = "FreeConnect-test.conf"
 
 
 def adb(*args):
@@ -64,9 +71,9 @@ class TestResponse(BaseHTTPRequestHandler):
         self.wfile.write(BODY)
 
 
-def fetch_fixture(port):
+def fetch_fixture(port, address="10.0.2.2"):
     # Keep netcat's input open while the server sends its reply.
-    command = f"(printf 'GET / HTTP/1.0\r\n\r\n'; sleep 5) | nc -w 5 10.0.2.2 {port}"
+    command = f"(printf 'GET / HTTP/1.0\r\n\r\n'; sleep 5) | nc -w 5 {address} {port}"
     # Exercise the Android shell UID's normal route while using root only for counters.
     response = adb("shell", f"su shell sh -c {shlex.quote(command)}")
     assert response.endswith(BODY.decode()), response[:200]
@@ -147,6 +154,95 @@ def smoke(apk, port):
         print(f"VPN lifecycle and TCP forwarding passed ({attempt + 1}/2)", flush=True)
 
 
+def host(*args, input_text=None):
+    return subprocess.check_output(args, input=input_text, text=True, timeout=15).strip()
+
+
+class UdpEcho(socketserver.BaseRequestHandler):
+    def handle(self):
+        message, sock = self.request
+        sock.sendto(b"WireGuard UDP " + message, self.client_address)
+
+
+def import_wireguard():
+    tap(wait_for("Импорт профиля"))
+    tap(wait_for("WireGuard (.conf)"))
+    nodes = screen()
+    if WIREGUARD_FILE not in visible(nodes):
+        drawer = next((node for node in nodes if node.get("content-desc") == "Show roots"), None)
+        if drawer is not None:
+            tap(drawer)
+        tap(wait_for("Downloads"))
+    tap(wait_for(WIREGUARD_FILE))
+    wait_for("Импорт WireGuard")
+    tap(wait_for("Закрыть"))
+
+
+def smoke_wireguard():
+    # The Linux peer exists only on this CI runner. Keys and configuration are disposable.
+    with tempfile.TemporaryDirectory() as temp_dir:
+        path = Path(temp_dir)
+        server_key, client_key = (host("wg", "genkey") for _ in range(2))
+        server_public, client_public = (
+            host("wg", "pubkey", input_text=key + "\n") for key in (server_key, client_key)
+        )
+        key_file = path / "server.key"
+        key_file.touch(mode=0o600)
+        key_file.write_text(server_key + "\n")
+        host("sudo", "ip", "link", "add", WIREGUARD_NAME, "type", "wireguard")
+        try:
+            host("sudo", "ip", "addr", "add", WIREGUARD_HOST + "/30", "dev", WIREGUARD_NAME)
+            host("sudo", "wg", "set", WIREGUARD_NAME, "private-key", str(key_file),
+                 "peer", client_public, "allowed-ips", WIREGUARD_CLIENT + "/32")
+            host("sudo", "ip", "link", "set", WIREGUARD_NAME, "up")
+            port = int(host("sudo", "wg", "show", WIREGUARD_NAME, "listen-port"))
+            assert port > 0
+            conf = path / WIREGUARD_FILE
+            conf.write_text(
+                f"[Interface]\nPrivateKey = {client_key}\nAddress = {WIREGUARD_CLIENT}/32\n"
+                f"\n[Peer]\nPublicKey = {server_public}\nEndpoint = 10.0.2.2:{port}\n"
+                f"AllowedIPs = {WIREGUARD_HOST}/32\n"
+            )
+            adb("shell", "mkdir", "-p", "/sdcard/Download")
+            adb("push", str(conf), "/sdcard/Download/" + WIREGUARD_FILE)
+            import_wireguard()
+            tap(wait_for("ALT · Разбиение TCP"))
+            tap(wait_for("WireGuard"))
+            tap(wait_for("Включить"))
+            wait_for("VPN активен", allow_system_dialogs=True)
+            assert WIREGUARD_CLIENT in adb("shell", "ip", "addr", "show", "tun0")
+            with ThreadingHTTPServer((WIREGUARD_HOST, 0), TestResponse) as tcp:
+                threading.Thread(target=tcp.serve_forever, daemon=True).start()
+                try:
+                    fetch_fixture(tcp.server_port, WIREGUARD_HOST)
+                finally:
+                    tcp.shutdown()
+            with socketserver.UDPServer((WIREGUARD_HOST, 0), UdpEcho) as udp:
+                threading.Thread(target=udp.serve_forever, daemon=True).start()
+                try:
+                    request = (
+                        f"(printf 'fixture'; sleep 2) | timeout 4 nc -u -w 2 "
+                        f"{WIREGUARD_HOST} {udp.server_address[1]}"
+                    )
+                    response = subprocess.run(
+                        ["adb", "shell", f"su shell sh -c {shlex.quote(request)}"],
+                        capture_output=True, text=True, timeout=12,
+                    )
+                    assert "WireGuard UDP fixture" in response.stdout, response.stderr
+                finally:
+                    udp.shutdown()
+            handshake = host("sudo", "wg", "show", WIREGUARD_NAME, "latest-handshakes").split()
+            assert handshake and int(handshake[-1]) > 0, "WireGuard handshake did not finish"
+            tap(wait_for("Проверить"))
+            wait_for("WireGuard · сервер ответил")
+            tap(wait_for("Отключить"))
+            wait_for("Отключено")
+            assert WIREGUARD_CLIENT not in adb("shell", "ip", "addr")
+            print("WireGuard import, authenticated handshake, TCP, UDP, and shutdown passed", flush=True)
+        finally:
+            host("sudo", "ip", "link", "delete", WIREGUARD_NAME)
+
+
 if __name__ == "__main__":
     with ThreadingHTTPServer(("127.0.0.1", 0), TestResponse) as fixture:
         threading.Thread(target=fixture.serve_forever, daemon=True).start()
@@ -154,3 +250,4 @@ if __name__ == "__main__":
             smoke(sys.argv[1], fixture.server_port)
         finally:
             fixture.shutdown()
+    smoke_wireguard()

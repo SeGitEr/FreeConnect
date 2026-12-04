@@ -32,5 +32,8 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Local user-controlled VPN for network connectivity" />
         </service>
+        <service android:name="com.wireguard.android.backend.GoBackend$VpnService">
+            <meta-data android:name="android.net.VpnService.SUPPORTS_ALWAYS_ON" android:value="false" />
+        </service>
     </application>
 </manifest>
