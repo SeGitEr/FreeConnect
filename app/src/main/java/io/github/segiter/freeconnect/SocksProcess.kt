@@ -17,7 +17,7 @@ internal class SocksProcess(
     executable: String,
     private val engine: String,
     arguments: (Int) -> List<String>,
-    onExit: ((Relay) -> Unit)? = null
+    onExit: ((Relay, Int?) -> Unit)? = null
 ) : Relay {
     private val closed = AtomicBoolean()
     override val port: Int = ServerSocket(0, 1, loopback).use { it.localPort }
@@ -39,8 +39,8 @@ internal class SocksProcess(
             process = child
             if (onExit != null) {
                 thread(name = "$engine-monitor", isDaemon = true) {
-                    child.waitFor()
-                    if (!closed.get()) onExit(this)
+                    val exitCode = child.waitFor()
+                    if (!closed.get()) onExit(this, exitCode)
                 }
             }
         } catch (error: Exception) {
@@ -89,7 +89,7 @@ internal class SocksProcess(
     companion object {
         private val loopback = InetAddress.getByName("127.0.0.1")
 
-        fun byeDpi(context: Context, arguments: List<String>, onExit: ((Relay) -> Unit)? = null) =
+        fun byeDpi(context: Context, arguments: List<String>, onExit: ((Relay, Int?) -> Unit)? = null) =
             SocksProcess(context, "libciadpi_exec.so", "ByeDPI", { port ->
                 listOf("--ip", "127.0.0.1", "--port", port.toString(), "--max-conn", "128") + arguments
             }, onExit)

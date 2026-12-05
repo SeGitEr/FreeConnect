@@ -30,13 +30,13 @@ internal interface Relay : Closeable {
     fun isRunning(): Boolean
 
     companion object {
-        fun open(context: Context, strategy: Strategy, onExit: (Relay) -> Unit): Relay =
+        fun open(context: Context, strategy: Strategy, onExit: (Relay, Int?) -> Unit): Relay =
             strategy.arguments?.let { SocksProcess.byeDpi(context, ByeDpiArguments.parse(it), onExit) }
                 ?: NativeRelay(context, strategy, onExit)
     }
 }
 
-private class NativeRelay(context: Context, strategy: Strategy, onExit: (Relay) -> Unit) : Relay {
+private class NativeRelay(context: Context, strategy: Strategy, onExit: (Relay, Int?) -> Unit) : Relay {
     private val engine = NativeEngine()
     private val guard = Any()
     private var running = true
@@ -57,8 +57,9 @@ private class NativeRelay(context: Context, strategy: Strategy, onExit: (Relay) 
         descriptor = (opened shr 16).toInt()
         nativePort = (opened and 0xffff).toInt()
         worker = thread(name = "freeconnect-relay") {
+            var exitCode: Int? = null
             try {
-                engine.runProxy(descriptor)
+                exitCode = engine.runProxy(descriptor)
             } finally {
                 val unexpected = synchronized(guard) {
                     engine.closeProxy(descriptor)
@@ -67,7 +68,7 @@ private class NativeRelay(context: Context, strategy: Strategy, onExit: (Relay) 
                     !stopping
                 }
                 bridge?.close()
-                if (unexpected) onExit(this)
+                if (unexpected) onExit(this, exitCode)
             }
         }
         if (strategy.preset == AndroidPreset.TPWS) {

@@ -171,7 +171,8 @@ def verify_upgrade(baseline, apk, expect_success=False):
     update = subprocess.run(["adb", "install", "-r", apk], capture_output=True, text=True, timeout=60)
     assert adb(*preferences) == before, "Upgrade changed the existing network preferences"
     if update.returncode == 0:
-        assert "versionCode=8 " in adb("shell", "dumpsys", "package", PACKAGE)
+        installed = adb("shell", "dumpsys", "package", PACKAGE)
+        assert int(re.search(r"versionCode=(\d+)", installed)[1]) > 7
         launch()
         wait_for("ALT · Разбиение TCP")
         name = "Matching test certificates" if expect_success else "Published certificates"
@@ -275,6 +276,35 @@ def smoke_minimum_api(apk, port):
     print("Android 8: original ByeDPI started, forwarded VPN TCP, and stopped", flush=True)
 
 
+def bye_dpi_pid():
+    processes = adb("shell", "ps", "-A", "-w", "-o", "PID,ARGS")
+    for line in processes.splitlines()[1:]:
+        fields = line.split(maxsplit=2)
+        if len(fields) >= 2 and PACKAGE in fields[1] and fields[1].endswith("/libciadpi_exec.so"):
+            return int(fields[0])
+    return None
+
+
+def verify_bye_dpi_recovery(port):
+    original = bye_dpi_pid()
+    assert original is not None, "Original ciadpi process unavailable"
+    adb("shell", "kill", "-KILL", str(original))
+    for _ in range(25):
+        restarted = bye_dpi_pid()
+        if restarted is not None and restarted != original:
+            break
+        time.sleep(1)
+    else:
+        raise AssertionError("ByeDPI did not restart after a forced process exit")
+    wait_for("VPN активен")
+    wait_for("ByeDPI · Профиль YouTube")
+    before = tun_bytes()
+    fetch_fixture(port)
+    assert tun_bytes()[0] - before[0] >= len(BODY)
+    assert bye_dpi_pid() == restarted
+    print("ByeDPI kept the same profile and resumed VPN TCP after process exit", flush=True)
+
+
 def smoke_bye_dpi(port):
     built_in = "ByeDPI · Профиль YouTube"
     custom = "ByeDPI · Своя команда"
@@ -302,6 +332,7 @@ def smoke_bye_dpi(port):
                         fetch_udp_fixture("10.0.2.2", udp.server_address[1])
                     finally:
                         udp.shutdown()
+                verify_bye_dpi_recovery(port)
                 tap(wait_for("Отключить"))
                 wait_for("Отключено")
                 print("Screenshot profile: upstream ByeDPI SOCKS, TLS and VPN UDP passed", flush=True)
