@@ -27,6 +27,11 @@ def adb(*args):
     return subprocess.check_output(["adb", *args], text=True, timeout=45).strip()
 
 
+def launch():
+    result = adb("shell", "am", "start", "-n", f"{PACKAGE}/.MainActivity")
+    assert "Error" not in result, result
+
+
 def screen():
     adb("shell", "uiautomator", "dump", WINDOW_DUMP)
     return list(ET.fromstring(adb("shell", "cat", WINDOW_DUMP)).iter("node"))
@@ -138,13 +143,13 @@ def choose_strategy(current, title):
     raise AssertionError(f"Strategy missing from menu: {title}")
 
 
-def verify_upgrade(baseline, apk):
+def verify_upgrade(baseline, apk, expect_success=False):
     if baseline is None or not baseline.is_file():
         print("Baseline APK unavailable; official in-place upgrade check skipped", flush=True)
         return
     adb("install", "-r", str(baseline))
     assert "versionCode=7 " in adb("shell", "dumpsys", "package", PACKAGE)
-    adb("shell", "am", "start", "-W", "-n", f"{PACKAGE}/.MainActivity")
+    launch()
     choose_strategy("Автоматически", "ALT · Разбиение TCP")
     wait_for("ALT · Разбиение TCP")
     preferences = ("shell", "run-as", PACKAGE, "cat", "shared_prefs/network_profiles.xml")
@@ -154,25 +159,25 @@ def verify_upgrade(baseline, apk):
     assert adb(*preferences) == before, "Upgrade changed the existing network preferences"
     if update.returncode == 0:
         assert "versionCode=8 " in adb("shell", "dumpsys", "package", PACKAGE)
-        print("Official 1.4.0 upgraded in place with preferences intact", flush=True)
+        name = "Matching test certificates" if expect_success else "Published certificates"
+        print(f"{name}: 1.4.0 upgraded in place with preferences intact", flush=True)
     else:
+        assert not expect_success, update.stderr
         assert "INSTALL_FAILED_UPDATE_INCOMPATIBLE" in update.stdout + update.stderr, update.stderr
         assert "versionCode=7 " in adb("shell", "dumpsys", "package", PACKAGE)
         print("Official 1.4.0 upgrade rejected: APK signing certificates differ", flush=True)
-        adb("uninstall", PACKAGE)
-    if update.returncode == 0:
-        adb("shell", "pm", "clear", PACKAGE)
+    adb("shell", "am", "force-stop", PACKAGE)
+    adb("shell", "input", "keyevent", "KEYCODE_HOME")
+    adb("uninstall", PACKAGE)
 
 
-def smoke(apk, port, baseline=None):
+def smoke(apk, port):
     adb("root")
     adb("wait-for-device")
     assert adb("shell", "id", "-u") == "0", "Emulator requires root to read TUN counters"
-    adb("shell", "input", "keyevent", "82")
-    verify_upgrade(baseline, apk)
     adb("install", "-r", apk)
     adb("shell", "input", "keyevent", "82")
-    adb("shell", "am", "start", "-W", "-n", f"{PACKAGE}/.MainActivity")
+    launch()
     fetch_fixture(port)
     choose_strategy("Автоматически", "ALT · Разбиение TCP")
 
@@ -224,6 +229,21 @@ def smoke_new_profiles(port):
         current = title
         print("Profile lifecycle and TCP forwarding passed:", title, flush=True)
     choose_strategy(current, "ALT · Разбиение TCP")
+
+
+def smoke_minimum_api(apk, port):
+    adb("install", "-r", apk)
+    adb("shell", "input", "keyevent", "82")
+    launch()
+    choose_strategy("Автоматически", "ByeDPI · Профиль YouTube")
+    tap(wait_for("Включить"))
+    wait_for("VPN активен", allow_system_dialogs=True)
+    before = tun_bytes()
+    fetch_fixture(port)
+    assert tun_bytes()[0] - before[0] >= len(BODY)
+    tap(wait_for("Отключить"))
+    wait_for("Отключено")
+    print("Android 8: original ByeDPI started, forwarded VPN TCP, and stopped", flush=True)
 
 
 def smoke_bye_dpi(port):
@@ -374,14 +394,34 @@ def smoke_wireguard():
             host("sudo", "ip", "link", "delete", WIREGUARD_NAME)
 
 
-if __name__ == "__main__":
+def main():
+    minimum_api = "--minimum-api" in sys.argv
     with ThreadingHTTPServer(("127.0.0.1", 0), TestResponse) as fixture:
         threading.Thread(target=fixture.serve_forever, daemon=True).start()
         try:
-            baseline = Path(sys.argv[2]) if len(sys.argv) > 2 else None
-            smoke(sys.argv[1], fixture.server_port, baseline)
-            smoke_new_profiles(fixture.server_port)
-            smoke_bye_dpi(fixture.server_port)
+            if minimum_api:
+                adb("root")
+                adb("wait-for-device")
+                smoke_minimum_api(sys.argv[1], fixture.server_port)
+            else:
+                smoke(sys.argv[1], fixture.server_port)
+                smoke_new_profiles(fixture.server_port)
+                smoke_bye_dpi(fixture.server_port)
         finally:
             fixture.shutdown()
-    smoke_wireguard()
+    if not minimum_api:
+        smoke_wireguard()
+        adb("shell", "am", "force-stop", PACKAGE)
+        adb("shell", "input", "keyevent", "KEYCODE_HOME")
+        adb("uninstall", PACKAGE)
+        if len(sys.argv) > 4 and Path(sys.argv[3]).is_file():
+            verify_upgrade(Path(sys.argv[3]), sys.argv[4], expect_success=True)
+        verify_upgrade(Path(sys.argv[2]) if len(sys.argv) > 2 else None, sys.argv[1])
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        subprocess.run(["adb", "logcat", "-b", "crash", "-d", "-t", "100"], check=False, timeout=15)
+        raise

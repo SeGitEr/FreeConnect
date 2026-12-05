@@ -73,6 +73,10 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [26, 34]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -80,7 +84,7 @@ jobs:
           name: ${{ needs.build.outputs.artifact }}
           path: dist/
       - name: Fetch the published 1.4.0 build for the upgrade check
-        if: github.ref_name == 'codex/freeconnect-1.5.0'
+        if: matrix.api == 34 && github.ref_name == 'codex/freeconnect-1.5.0'
         uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
@@ -88,24 +92,46 @@ jobs:
           name: FreeConnect-1.4.0-d10b572466e86117d848d32bcba3bf7c4616643e
           path: baseline/
         continue-on-error: true
+      - name: Prepare temporary matching-signature upgrade fixtures
+        if: matrix.api == 34
+        env:
+          CURRENT_APK: dist/${{ needs.build.outputs.apk }}
+        run: |
+          OLD_APK=baseline/FreeConnect-1.4.0-debug.apk
+          if [[ ! -f "$OLD_APK" ]]; then exit 0; fi
+          SIGNER="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          "$SIGNER" verify --print-certs "$OLD_APK"
+          "$SIGNER" verify --print-certs "$CURRENT_APK"
+          FIXTURE_KEYS="$(mktemp -d)"
+          trap 'rm -rf "$FIXTURE_KEYS"' EXIT
+          keytool -genkeypair -noprompt -keyalg RSA -keysize 2048 -validity 2 \
+            -dname 'CN=FreeConnect emulator migration fixture' -alias fixture \
+            -keystore "$FIXTURE_KEYS/fixture.p12" -storepass android
+          for pair in "old:$OLD_APK" "new:$CURRENT_APK"; do
+            "$SIGNER" sign --ks "$FIXTURE_KEYS/fixture.p12" --ks-pass pass:android \
+              --v4-signing-enabled false --out "baseline/${pair%%:*}-migration.apk" "${pair#*:}"
+          done
       - name: Enable KVM access for the emulator
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
       - name: Install tools for the test WireGuard peer
+        if: matrix.api == 34
         run: |
           if ! command -v wg >/dev/null; then
             sudo apt-get -q update
             sudo apt-get -qy install --no-install-recommends wireguard-tools
           fi
-      - name: Verify the local VPN and WireGuard traffic
+      - name: Verify VPN traffic
         uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: 34
+          api-level: ${{ matrix.api }}
           target: default
           arch: x86_64
           profile: pixel_2
           disable-animations: true
-          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -no-audio -no-boot-anim
-          script: python3 tools/android_smoke.py "dist/${{ needs.build.outputs.apk }}" baseline/FreeConnect-1.4.0-debug.apk
+          emulator-options: -no-window -gpu swiftshader -no-snapshot -no-audio -no-boot-anim
+          script: >-
+            python3 tools/android_smoke.py "dist/${{ needs.build.outputs.apk }}"
+            ${{ matrix.api == 26 && '--minimum-api' || 'baseline/FreeConnect-1.4.0-debug.apk baseline/old-migration.apk baseline/new-migration.apk' }}
