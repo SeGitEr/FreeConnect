@@ -127,6 +127,16 @@ def tun_bytes():
     return tuple(map(int, matches))
 
 
+def legacy_tun_bytes():
+    counters = adb("shell", "cat", "/proc/net/dev")
+    for line in counters.splitlines():
+        name, _, fields = line.partition(":")
+        if name.strip() == "tun0":
+            values = fields.split()
+            return int(values[0]), int(values[8])
+    raise AssertionError(f"VPN counters unavailable: {counters}")
+
+
 def choose_strategy(current, title):
     tap(wait_for(current))
     for _ in range(3):
@@ -234,15 +244,29 @@ def smoke_new_profiles(port):
 
 
 def smoke_minimum_api(apk, port):
+    # Keep the transport stable during the minimum-SDK test.
+    adb("shell", "svc", "data", "disable")
+    adb("shell", "svc", "wifi", "enable")
+    for _ in range(25):
+        state = adb("shell", "dumpsys", "connectivity")
+        default = re.search(r"Active default network: (\d+)", state)
+        if default and any("[type: WIFI" in line and f"network{{{default[1]}}}" in line
+                           for line in state.splitlines()):
+            break
+        time.sleep(1)
+    else:
+        raise AssertionError("Android 8 Wi-Fi did not become the default network")
     adb("install", "-r", apk)
     adb("shell", "input", "keyevent", "82")
     launch()
     choose_strategy("Автоматически", "ByeDPI · Профиль YouTube")
+    wait_for("ByeDPI · Профиль YouTube")
     tap(wait_for("Включить"))
     wait_for("VPN активен", allow_system_dialogs=True)
-    before = tun_bytes()
+    before = legacy_tun_bytes()
     fetch_fixture(port)
-    assert tun_bytes()[0] - before[0] >= len(BODY)
+    after = legacy_tun_bytes()
+    assert after[0] - before[0] >= len(BODY) and after[1] > before[1], (before, after)
     tap(wait_for("Отключить"))
     wait_for("Отключено")
     print("Android 8: original ByeDPI started, forwarded VPN TCP, and stopped", flush=True)
