@@ -277,11 +277,12 @@ def smoke_minimum_api(apk, port):
 
 
 def bye_dpi_pid():
-    processes = adb("shell", "ps", "-A", "-w", "-o", "PID,ARGS")
+    parents = set(adb("shell", "pidof", PACKAGE).split())
+    processes = adb("shell", "ps", "-A", "-o", "PID,PPID,NAME")
     for line in processes.splitlines()[1:]:
-        fields = line.split(maxsplit=2)
-        if len(fields) >= 2 and PACKAGE in fields[1] and fields[1].endswith("/libciadpi_exec.so"):
-            return int(fields[0])
+        pid, parent, name = line.split(maxsplit=2)
+        if parent in parents and name.rsplit("/", 1)[-1].lstrip("[").startswith("libciadpi_exec"):
+            return int(pid)
     return None
 
 
