@@ -79,10 +79,13 @@ class TestResponse(BaseHTTPRequestHandler):
 
 def fetch_fixture(port, address="10.0.2.2"):
     # Keep netcat's input open while the server sends its reply.
-    command = f"(printf 'GET / HTTP/1.0\r\n\r\n'; sleep 5) | nc -w 5 {address} {port}"
+    command = f"(printf 'GET / HTTP/1.0\r\n\r\n'; sleep 5) | timeout 9 nc -w 5 {address} {port}"
     # Exercise the Android shell UID's normal route while using root only for counters.
-    response = adb("shell", f"su shell sh -c {shlex.quote(command)}")
-    assert response.endswith(BODY.decode()), response[:200]
+    reply = subprocess.run(
+        ["adb", "shell", f"su shell sh -c {shlex.quote(command)}"],
+        capture_output=True, timeout=16,
+    )
+    assert reply.stdout.endswith(BODY), (reply.stdout[:200], reply.stderr)
 
 
 def fetch_through_relay(fixture_port, trust=None):
