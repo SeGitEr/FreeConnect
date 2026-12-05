@@ -1,8 +1,10 @@
 package io.github.segiter.freeconnect
 
 import android.net.Network
-import java.io.EOFException
+import java.io.BufferedInputStream
 import java.io.IOException
+import java.io.InputStream
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
@@ -11,6 +13,8 @@ import java.net.SocketTimeoutException
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
@@ -96,6 +100,46 @@ object NetworkProbes {
         return "HTTPS $count/${ServiceTarget.entries.size} · $points"
     }
 
+    fun videoSample(network: Network, port: Int?): VideoSample {
+        // Public Android Media3 test video.
+        val host = "storage.googleapis.com"
+        val path = "/exoplayer-test-media-0/BigBuckBunny_320x180.mp4"
+        val size = 64 * 1024
+        val started = System.nanoTime()
+        val worker = Executors.newSingleThreadExecutor()
+        val result = AtomicReference(VideoSample(0, 0))
+        return try {
+            val check = worker.submit {
+                var parts = 0
+                try {
+                    val addresses = network.getAllByName(host)
+                    val address = addresses.firstOrNull { it is Inet4Address }
+                        ?: addresses.firstOrNull() ?: throw IOException("DNS")
+                    for (start in listOf(0, size)) {
+                        response(host, path, network, address, port, Progress(), 3000,
+                            "bytes=$start-${start + size - 1}") { input ->
+                            PartialVideoResponse.read(input, start, size)
+                        }
+                        parts++
+                        result.set(VideoSample(parts, elapsedSince(started)))
+                    }
+                } catch (_: SocketTimeoutException) {
+                    result.set(VideoSample(parts, elapsedSince(started), "тайм-аут"))
+                } catch (_: IOException) {
+                    result.set(VideoSample(parts, elapsedSince(started), "данные недоступны"))
+                }
+            }
+            check.get(7, TimeUnit.SECONDS)
+            result.get()
+        } catch (_: TimeoutException) {
+            result.get().copy(elapsedMillis = elapsedSince(started), issue = "тайм-аут")
+        } finally {
+            worker.shutdownNow()
+        }
+    }
+
+    private fun elapsedSince(start: Long) = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
+
     private fun check(
         target: ServiceTarget,
         network: Network,
@@ -127,45 +171,9 @@ object NetworkProbes {
     private fun checkAddress(
         target: ServiceTarget, network: Network, address: InetAddress, port: Int?, progress: Progress, timeout: Int
     ): ProbeResult {
-        progress.stage = if (port == null) ProbeStage.TCP else ProbeStage.PROXY
         return try {
-            Socket(Proxy.NO_PROXY).use { socket ->
-                socket.soTimeout = timeout
-                if (port == null) {
-                    network.bindSocket(socket)
-                    socket.connect(InetSocketAddress(address, 443), timeout)
-                } else {
-                    socket.connect(InetSocketAddress("127.0.0.1", port), timeout)
-                    progress.stage = ProbeStage.SOCKS
-                    LocalSocks.connect(socket.inputStream, socket.outputStream, address, 443) {
-                        progress.stage = ProbeStage.UPSTREAM
-                    }
-                }
-                progress.stage = ProbeStage.TLS
-                (tls.createSocket(socket, target.host, 443, true) as SSLSocket).use { secure ->
-                    secure.soTimeout = timeout
-                    secure.sslParameters = secure.sslParameters.apply {
-                        endpointIdentificationAlgorithm = "HTTPS"
-                        serverNames = listOf(SNIHostName(target.host))
-                    }
-                    secure.startHandshake()
-                    progress.stage = ProbeStage.HTTP
-                    val request = "GET ${target.path} HTTP/1.1\r\nHost: ${target.host}\r\nConnection: close\r\n\r\n"
-                    secure.outputStream.write(request.toByteArray(Charsets.US_ASCII))
-                    secure.outputStream.flush()
-
-                    val input = secure.inputStream
-                    val line = buildString {
-                        repeat(256) {
-                            val character = input.read()
-                            if (character < 0) throw EOFException()
-                            if (character.toChar() == '\n') return@buildString
-                            if (character.toChar() != '\r') append(character.toChar())
-                        }
-                        throw IOException("Invalid status line")
-                    }
-                    ProbeResult.fromStatusLine(line)
-                }
+            response(target.host, target.path, network, address, port, progress, timeout) { input ->
+                ProbeResult.fromStatusLine(readLine(input, 256))
             }
         } catch (_: SocketTimeoutException) {
             ProbeResult.Failure(progress.stage, timeout = true)
@@ -173,6 +181,45 @@ object NetworkProbes {
             ProbeResult.Failure(progress.stage, socksCode = error.code)
         } catch (_: IOException) {
             ProbeResult.Failure(progress.stage)
+        }
+    }
+
+    private fun <T> response(
+        host: String, path: String, network: Network, address: InetAddress,
+        port: Int?, progress: Progress, timeout: Int, range: String? = null,
+        read: (InputStream) -> T
+    ): T {
+        progress.stage = if (port == null) ProbeStage.TCP else ProbeStage.PROXY
+        return Socket(Proxy.NO_PROXY).use { socket ->
+            socket.soTimeout = timeout
+            if (port == null) {
+                network.bindSocket(socket)
+                socket.connect(InetSocketAddress(address, 443), timeout)
+            } else {
+                socket.connect(InetSocketAddress("127.0.0.1", port), timeout)
+                progress.stage = ProbeStage.SOCKS
+                LocalSocks.connect(socket.inputStream, socket.outputStream, address, 443) {
+                    progress.stage = ProbeStage.UPSTREAM
+                }
+            }
+            progress.stage = ProbeStage.TLS
+            (tls.createSocket(socket, host, 443, true) as SSLSocket).use { secure ->
+                secure.soTimeout = timeout
+                secure.sslParameters = secure.sslParameters.apply {
+                    endpointIdentificationAlgorithm = "HTTPS"
+                    serverNames = listOf(SNIHostName(host))
+                }
+                secure.startHandshake()
+                progress.stage = ProbeStage.HTTP
+                val request = buildString {
+                    append("GET $path HTTP/1.1\r\nHost: $host\r\nConnection: close\r\n")
+                    if (range != null) append("Range: $range\r\n")
+                    append("\r\n")
+                }
+                secure.outputStream.write(request.toByteArray(Charsets.US_ASCII))
+                secure.outputStream.flush()
+                read(BufferedInputStream(secure.inputStream))
+            }
         }
     }
 }

@@ -8,11 +8,9 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
-import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.Semaphore
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
@@ -29,47 +27,20 @@ internal class TpwsBridge(context: Context, private val udpPort: Int) : Closeabl
     private val slots = Semaphore(64)
     private val listener = ServerSocket(0, 32, loopback)
     val port: Int = listener.localPort
-    private val process: Process
-    private val tcpPort: Int
+    private val process: SocksProcess
 
     init {
-        var started: Process? = null
+        var started: SocksProcess? = null
         try {
-            val executable = File(context.applicationInfo.nativeLibraryDir, "libtpws_exec.so")
-            if (!executable.canExecute()) throw IOException("tpws executable unavailable")
-            tcpPort = ServerSocket(0, 1, loopback).use { it.localPort }
-            val child = ProcessBuilder(
-                executable.absolutePath, "--socks", "--bind-addr=127.0.0.1",
-                "--port=$tcpPort", "--split-pos=1,host+1"
-            ).directory(context.cacheDir).redirectErrorStream(true).start()
-            started = child
-            process = child
-            // Consume process output without collecting traffic or retaining logs.
-            thread(name = "tpws-output", isDaemon = true) {
-                runCatching { child.inputStream.use { stream ->
-                    val buffer = ByteArray(4096)
-                    while (stream.read(buffer) >= 0) Unit
-                } }
+            started = SocksProcess(context, "libtpws_exec.so", "Zapret TPWS", { port ->
+                listOf("--socks", "--bind-addr=127.0.0.1", "--port=$port", "--split-pos=1,host+1")
+            })
+            process = started
+            thread(name = "tpws-socks-bridge", isDaemon = true) {
+                acceptLoop()
             }
-            var ready = false
-            for (i in 0 until 40) {
-                if (!child.isAlive) throw IOException("tpws exited: ${child.exitValue()}")
-                val ok = runCatching {
-                    Socket().use { probe ->
-                        probe.connect(InetSocketAddress(loopback, tcpPort), 150)
-                        probe.soTimeout = 200
-                        probe.outputStream.write(byteArrayOf(5, 1, 0))
-                        val input = DataInputStream(probe.inputStream)
-                        input.readUnsignedByte() == 5 && input.readUnsignedByte() == 0
-                    }
-                }.getOrDefault(false)
-                if (ok) { ready = true; break }
-                Thread.sleep(50)
-            }
-            if (!ready) throw IOException("tpws SOCKS listener unavailable")
-            thread(name = "tpws-socks-bridge", isDaemon = true) { acceptLoop() }
         } catch (error: Exception) {
-            started?.destroy()
+            started?.close()
             runCatching { listener.close() }
             workers.shutdownNow()
             throw IOException("Could not start upstream tpws", error)
@@ -127,7 +98,7 @@ internal class TpwsBridge(context: Context, private val udpPort: Int) : Closeabl
             Socket().use { backend ->
                 clients.add(backend)
                 try {
-                    val target = if (command == 3) udpPort else tcpPort
+                    val target = if (command == 3) udpPort else process.port
                     backend.connect(InetSocketAddress(loopback, target), 3000)
                     backend.soTimeout = 5000
                     val remote = DataInputStream(backend.inputStream)
@@ -163,16 +134,13 @@ internal class TpwsBridge(context: Context, private val udpPort: Int) : Closeabl
         }
     }
 
-    fun isRunning() = !closed.get() && process.isAlive && !listener.isClosed
+    fun isRunning() = !closed.get() && process.isRunning() && !listener.isClosed
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         runCatching { listener.close() }
         clients.forEach { runCatching { it.close() } }
         workers.shutdownNow()
-        process.destroy()
-        runCatching {
-            if (!process.waitFor(1, TimeUnit.SECONDS)) process.destroyForcibly()
-        }
+        process.close()
     }
 }

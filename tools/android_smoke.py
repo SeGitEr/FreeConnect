@@ -3,6 +3,7 @@
 import re
 import shlex
 import socket
+import ssl
 import subprocess
 import socketserver
 import tempfile
@@ -58,7 +59,7 @@ def wait_for(text, allow_system_dialogs=False):
                 break
         else:
             for node in nodes:
-                if node.get("text") == text:
+                if node.get("text", "").casefold() == text.casefold():
                     return node
         time.sleep(2)
     raise AssertionError(f"Missing control or state {text}: {visible(nodes)}")
@@ -79,7 +80,7 @@ def fetch_fixture(port, address="10.0.2.2"):
     assert response.endswith(BODY.decode()), response[:200]
 
 
-def fetch_through_relay(fixture_port):
+def fetch_through_relay(fixture_port, trust=None):
     uid = re.search(r"uid:(\d+)", adb("shell", "cmd", "package", "list", "packages", "-U", PACKAGE))
     assert uid is not None, "Application UID unavailable"
     listeners = [
@@ -98,9 +99,18 @@ def fetch_through_relay(fixture_port):
                 relay.sendall(bytes((5, 1, 0, 1, 10, 0, 2, 2)) + fixture_port.to_bytes(2, "big"))
                 reply = incoming.read(10)
                 assert reply[:4] == bytes((5, 0, 0, 1)), f"SOCKS5 CONNECT reply {reply.hex()}"
+            if trust is None:
                 relay.sendall(b"GET / HTTP/1.0\r\n\r\n")
-                assert incoming.read().endswith(BODY), "Relay returned an incomplete HTTP response"
-        print("TCP forwarding through the relay confirmed", flush=True)
+                with relay.makefile("rb") as incoming:
+                    response = incoming.read()
+            else:
+                with trust.wrap_socket(relay, server_hostname="fixture.freeconnect.test") as secure:
+                    secure.sendall(b"GET / HTTP/1.0\r\n\r\n")
+                    with secure.makefile("rb") as incoming:
+                        response = incoming.read()
+            assert response.endswith(BODY), "Relay returned an incomplete response"
+        print("TLS forwarding through ByeDPI confirmed" if trust else
+              "TCP forwarding through the relay confirmed", flush=True)
     finally:
         adb("forward", "--remove", f"tcp:{forwarded}")
 
@@ -112,16 +122,59 @@ def tun_bytes():
     return tuple(map(int, matches))
 
 
-def smoke(apk, port):
+def choose_strategy(current, title):
+    tap(wait_for(current))
+    for _ in range(3):
+        nodes = screen()
+        match = next((node for node in nodes if node.get("text") == title), None)
+        if match is not None:
+            tap(match)
+            return
+        listing = next(node for node in nodes if node.get("scrollable") == "true"
+                       and node.get("class") == "android.widget.ListView")
+        x1, y1, x2, y2 = map(int, re.findall(r"\d+", listing.get("bounds")))
+        x = str((x1 + x2) // 2)
+        adb("shell", "input", "swipe", x, str(y2 - 30), x, str(y1 + 30), "300")
+    raise AssertionError(f"Strategy missing from menu: {title}")
+
+
+def verify_upgrade(baseline, apk):
+    if baseline is None or not baseline.is_file():
+        print("Baseline APK unavailable; official in-place upgrade check skipped", flush=True)
+        return
+    adb("install", "-r", str(baseline))
+    assert "versionCode=7 " in adb("shell", "dumpsys", "package", PACKAGE)
+    adb("shell", "am", "start", "-W", "-n", f"{PACKAGE}/.MainActivity")
+    choose_strategy("Автоматически", "ALT · Разбиение TCP")
+    wait_for("ALT · Разбиение TCP")
+    preferences = ("shell", "run-as", PACKAGE, "cat", "shared_prefs/network_profiles.xml")
+    before = adb(*preferences)
+    assert "ALT_TCP" in before
+    update = subprocess.run(["adb", "install", "-r", apk], capture_output=True, text=True, timeout=60)
+    assert adb(*preferences) == before, "Upgrade changed the existing network preferences"
+    if update.returncode == 0:
+        assert "versionCode=8 " in adb("shell", "dumpsys", "package", PACKAGE)
+        print("Official 1.4.0 upgraded in place with preferences intact", flush=True)
+    else:
+        assert "INSTALL_FAILED_UPDATE_INCOMPATIBLE" in update.stdout + update.stderr, update.stderr
+        assert "versionCode=7 " in adb("shell", "dumpsys", "package", PACKAGE)
+        print("Official 1.4.0 upgrade rejected: APK signing certificates differ", flush=True)
+        adb("uninstall", PACKAGE)
+    if update.returncode == 0:
+        adb("shell", "pm", "clear", PACKAGE)
+
+
+def smoke(apk, port, baseline=None):
     adb("root")
     adb("wait-for-device")
     assert adb("shell", "id", "-u") == "0", "Emulator requires root to read TUN counters"
+    adb("shell", "input", "keyevent", "82")
+    verify_upgrade(baseline, apk)
     adb("install", "-r", apk)
     adb("shell", "input", "keyevent", "82")
     adb("shell", "am", "start", "-W", "-n", f"{PACKAGE}/.MainActivity")
     fetch_fixture(port)
-    tap(wait_for("Автоматически"))
-    tap(wait_for("ALT · Разбиение TCP"))
+    choose_strategy("Автоматически", "ALT · Разбиение TCP")
 
     for attempt in range(2):
         tap(wait_for("Включить"))
@@ -159,8 +212,7 @@ def smoke_new_profiles(port):
     for title in ("ALT12 · Android-адаптация", "ALT11 · Android-адаптация",
                   "ALT13 · Android-адаптация", "EXP · Android-эксперимент",
                   "TPWS · оригинальный Zapret (TCP)"):
-        tap(wait_for(current))
-        tap(wait_for(title))
+        choose_strategy(current, title)
         tap(wait_for("Включить"))
         wait_for("VPN активен", allow_system_dialogs=True)
         before = tun_bytes()
@@ -171,8 +223,60 @@ def smoke_new_profiles(port):
         wait_for("Отключено")
         current = title
         print("Profile lifecycle and TCP forwarding passed:", title, flush=True)
-    tap(wait_for(current))
-    tap(wait_for("ALT · Разбиение TCP"))
+    choose_strategy(current, "ALT · Разбиение TCP")
+
+
+def smoke_bye_dpi(port):
+    built_in = "ByeDPI · Профиль YouTube"
+    custom = "ByeDPI · Своя команда"
+    choose_strategy("ALT · Разбиение TCP", built_in)
+    with tempfile.TemporaryDirectory() as temp_dir:
+        key = str(Path(temp_dir) / "key.pem")
+        cert = str(Path(temp_dir) / "cert.pem")
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                        "-subj", "/CN=fixture.freeconnect.test", "-addext",
+                        "subjectAltName=DNS:fixture.freeconnect.test", "-keyout", key, "-out", cert],
+                       check=True, capture_output=True, timeout=15)
+        server_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server_tls.load_cert_chain(cert, key)
+        trust = ssl.create_default_context(cafile=cert)
+        with ThreadingHTTPServer(("127.0.0.1", 0), TestResponse) as fixture:
+            fixture.socket = server_tls.wrap_socket(fixture.socket, server_side=True)
+            threading.Thread(target=fixture.serve_forever, daemon=True).start()
+            try:
+                tap(wait_for("Включить"))
+                wait_for("VPN активен")
+                fetch_through_relay(fixture.server_port, trust)
+                with socketserver.UDPServer(("127.0.0.1", 0), UdpEcho) as udp:
+                    threading.Thread(target=udp.serve_forever, daemon=True).start()
+                    try:
+                        fetch_udp_fixture("10.0.2.2", udp.server_address[1])
+                    finally:
+                        udp.shutdown()
+                tap(wait_for("Отключить"))
+                wait_for("Отключено")
+                print("Screenshot profile: upstream ByeDPI SOCKS, TLS and VPN UDP passed", flush=True)
+            finally:
+                fixture.shutdown()
+
+    tap(wait_for(built_in))
+    tap(wait_for("Своя команда"))
+    field = next(node for node in screen() if node.get("class") == "android.widget.EditText")
+    tap(field)
+    adb("shell", "input", "keyevent", "KEYCODE_MOVE_END")
+    adb("shell", "input", "text", "%s-s40+s")
+    adb("shell", "input", "keyevent", "4")
+    tap(wait_for("Сохранить и выбрать"))
+    wait_for(custom)
+    tap(wait_for("Включить"))
+    wait_for("VPN активен")
+    before = tun_bytes()
+    fetch_fixture(port)
+    assert tun_bytes()[0] - before[0] >= len(BODY)
+    tap(wait_for("Отключить"))
+    wait_for("Отключено")
+    print("Custom ByeDPI profile saved, enabled, and forwarded real VPN TCP", flush=True)
+    choose_strategy(custom, "ALT · Разбиение TCP")
 
 
 def host(*args, input_text=None):
@@ -182,7 +286,16 @@ def host(*args, input_text=None):
 class UdpEcho(socketserver.BaseRequestHandler):
     def handle(self):
         message, sock = self.request
-        sock.sendto(b"WireGuard UDP " + message, self.client_address)
+        sock.sendto(b"FreeConnect UDP " + message, self.client_address)
+
+
+def fetch_udp_fixture(address, port):
+    request = f"(printf 'fixture'; sleep 2) | timeout 4 nc -u -w 2 {address} {port}"
+    response = subprocess.run(
+        ["adb", "shell", f"su shell sh -c {shlex.quote(request)}"],
+        capture_output=True, text=True, timeout=12,
+    )
+    assert "FreeConnect UDP fixture" in response.stdout, (response.stdout, response.stderr)
 
 
 def import_wireguard():
@@ -233,8 +346,7 @@ def smoke_wireguard():
             adb("shell", "mkdir", "-p", "/sdcard/Download")
             adb("push", str(conf), "/sdcard/Download/" + WIREGUARD_FILE)
             import_wireguard()
-            tap(wait_for("ALT · Разбиение TCP"))
-            tap(wait_for("WireGuard"))
+            choose_strategy("ALT · Разбиение TCP", "WireGuard")
             tap(wait_for("Включить"))
             wait_for("VPN активен", allow_system_dialogs=True)
             assert WIREGUARD_CLIENT in adb("shell", "ip", "addr", "show", "tun0")
@@ -247,15 +359,7 @@ def smoke_wireguard():
             with socketserver.UDPServer((WIREGUARD_HOST, 0), UdpEcho) as udp:
                 threading.Thread(target=udp.serve_forever, daemon=True).start()
                 try:
-                    request = (
-                        f"(printf 'fixture'; sleep 2) | timeout 4 nc -u -w 2 "
-                        f"{WIREGUARD_HOST} {udp.server_address[1]}"
-                    )
-                    response = subprocess.run(
-                        ["adb", "shell", f"su shell sh -c {shlex.quote(request)}"],
-                        capture_output=True, text=True, timeout=12,
-                    )
-                    assert "WireGuard UDP fixture" in response.stdout, response.stderr
+                    fetch_udp_fixture(WIREGUARD_HOST, udp.server_address[1])
                 finally:
                     udp.shutdown()
             handshake = host("sudo", "wg", "show", WIREGUARD_NAME, "latest-handshakes").split()
@@ -274,8 +378,10 @@ if __name__ == "__main__":
     with ThreadingHTTPServer(("127.0.0.1", 0), TestResponse) as fixture:
         threading.Thread(target=fixture.serve_forever, daemon=True).start()
         try:
-            smoke(sys.argv[1], fixture.server_port)
+            baseline = Path(sys.argv[2]) if len(sys.argv) > 2 else None
+            smoke(sys.argv[1], fixture.server_port, baseline)
             smoke_new_profiles(fixture.server_port)
+            smoke_bye_dpi(fixture.server_port)
         finally:
             fixture.shutdown()
     smoke_wireguard()

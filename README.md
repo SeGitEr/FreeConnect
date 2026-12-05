@@ -1,3 +1,12 @@
+## FreeConnect 1.5.0
+
+Локальный VPN на Android 8 и новее. Использует оригинальный [ByeDPI](https://github.com/hufrea/byedpi) и Zapret TPWS из закреплённых ревизий. Для этих режимов достаточно разрешения Android на VPN.
+
+- **Стратегия → ByeDPI · Профиль YouTube** загружает команду со скриншота пользовательской проверки. **Стратегия → Своя команда** принимает строку аргументов ciadpi и проверяет её штатным движком перед сохранением. FreeConnect назначает локальный адрес и порт прокси.
+- **Автоматически** сравнивает доступность YouTube, Discord и Telegram. При ответе YouTube проверяет два диапазона публичного тестового видео. Профиль с передачей данных получает приоритет. Приложение хранит результаты отдельно по Wi-Fi и мобильной сети. Для Wi-Fi использует характеристики маршрута, когда Android их предоставляет.
+- **Запуск на телефоне**. Отключи другой VPN, выбери профиль YouTube и нажми **Включить**. В YouTube проверь запуск, перемотку и несколько минут воспроизведения сначала через Wi-Fi, затем через мобильную сеть. Запиши разрешение и задержки. **Проверить** и **Журнал диагностики** показывают веб-доступ и результат передачи тестового файла. Воспроизведение YouTube оценивается в самом YouTube.
+- **APK** доступен в разделе **Artifacts** успешной сборки. Обновление поверх 1.4.0 зависит от совпадения сертификата. Сборка GitHub использует debug-подпись. [GitHub Actions](https://github.com/SeGitEr/FreeConnect/actions/workflows/android.yml)
+
 ## FreeConnect 1.4.0 (experimental upstream tpws backend)
 
 New selectable mode TPWS starts the original bol-van/zapret v72.13 tpws executable compiled for Android from pinned upstream commit 87e058624c72863db53bdaf7fb6f16576dddb6ab. A loopback SOCKS5 bridge routes TCP CONNECT to tpws and UDP ASSOCIATE to the previous native relay. No root, no remote VPN relay, no Windows executable or kernel driver. This is the original TCP component, not a full winws/nfqws packet-level port. The mode uses one initial TCP split configuration and does not promise UDP/QUIC/voice bypass. Auto checks a direct baseline and at most four candidate profiles with shorter timeouts; manual profiles remain available. On Linux CI or local Linux, run `bash tools/build_tpws.sh` after installing the specified NDK before assembling the APK. The new mode must pass real-device testing; emulator fixture traffic cannot demonstrate bypass of provider restrictions.
@@ -47,6 +56,8 @@ FreeConnect запускает локальный сетевой сервис н
 
 ```sh
 git submodule update --init --recursive
+bash tools/build_ciadpi.sh
+bash tools/build_tpws.sh
 ./gradlew testDebugUnitTest lintDebug assembleDebug
 ```
 

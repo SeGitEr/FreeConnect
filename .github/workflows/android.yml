@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: apk-${{ github.workflow }}-${{ github.ref }}
@@ -16,6 +17,9 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      apk: ${{ steps.apk.outputs.apk }}
+      artifact: ${{ steps.apk.outputs.artifact }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,21 +33,39 @@ jobs:
           cache-read-only: ${{ github.event_name != 'push' }}
       - name: Install Android SDK packages
         run: $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'ndk;28.2.13676358'
-      - name: Build pinned upstream Zapret tpws for Android
-        run: bash tools/build_tpws.sh
+      - name: Build the native ByeDPI and Zapret executables
+        run: |
+          bash tools/build_ciadpi.sh
+          bash tools/build_tpws.sh
       - name: Run unit tests and assemble APK
         run: ./gradlew --no-daemon testDebugUnitTest lintDebug assembleDebug
       - name: Verify the APK
+        id: apk
         run: |
           APK=app/build/outputs/apk/debug/app-debug.apk
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$APK"
-          unzip -l "$APK" | grep -F libtpws_exec.so
+          TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+          "$TOOLS/apksigner" verify --verbose --print-certs "$APK"
+          "$TOOLS/zipalign" -c -P 16 4 "$APK"
+          "$TOOLS/aapt" dump badging "$APK" > apk-metadata.txt
+          grep -F "package: name='io.github.segiter.freeconnect'" apk-metadata.txt
+          grep -Fx "sdkVersion:'26'" apk-metadata.txt
+          VERSION="$(sed -nE "s/^package:.* versionName='([^']+)'.*/\1/p" apk-metadata.txt)"
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          NAME="FreeConnect-$VERSION-debug.apk"
+          unzip -Z1 "$APK" > apk-entries.txt
+          for abi in arm64-v8a armeabi-v7a x86_64 x86; do
+            for library in libciadpi_exec.so libtpws_exec.so libfreeconnect.so libhev-socks5-tunnel.so libwg-go.so; do
+              grep -Fx "lib/$abi/$library" apk-entries.txt
+            done
+          done
           mkdir -p dist
-          cp "$APK" dist/FreeConnect-1.4.0-debug.apk
-          (cd dist && sha256sum FreeConnect-1.4.0-debug.apk > SHA256SUMS)
+          cp "$APK" "dist/$NAME"
+          (cd dist && sha256sum "$NAME" > SHA256SUMS)
+          echo "apk=$NAME" >> "$GITHUB_OUTPUT"
+          echo "artifact=FreeConnect-$VERSION-$GITHUB_SHA" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
-          name: FreeConnect-1.4.0-${{ github.sha }}
+          name: ${{ steps.apk.outputs.artifact }}
           path: dist/
           if-no-files-found: error
 
@@ -55,8 +77,17 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: FreeConnect-1.4.0-${{ github.sha }}
+          name: ${{ needs.build.outputs.artifact }}
           path: dist/
+      - name: Fetch the published 1.4.0 build for the upgrade check
+        if: github.ref_name == 'codex/freeconnect-1.5.0'
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 47431758267
+          name: FreeConnect-1.4.0-d10b572466e86117d848d32bcba3bf7c4616643e
+          path: baseline/
+        continue-on-error: true
       - name: Enable KVM access for the emulator
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -77,4 +108,4 @@ jobs:
           profile: pixel_2
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -no-audio -no-boot-anim
-          script: python3 tools/android_smoke.py dist/FreeConnect-1.4.0-debug.apk
+          script: python3 tools/android_smoke.py "dist/${{ needs.build.outputs.apk }}" baseline/FreeConnect-1.4.0-debug.apk

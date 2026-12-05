@@ -7,18 +7,19 @@ import org.junit.Test
 
 class ProfilesTest {
     @Test
-    fun autoPrioritizesAlt12AndAlt11BeforeLegacyPresets() {
+    fun autoPrioritizesNativeByeDpiZapretAndRecentAltPresets() {
         assertEquals(
             listOf(
+                Strategy(AndroidPreset.BYEDPI_YOUTUBE),
                 Strategy(AndroidPreset.TPWS),
+                Strategy(AndroidPreset.ALT13),
                 Strategy(AndroidPreset.ALT12),
                 Strategy(AndroidPreset.ALT11),
-                Strategy(AndroidPreset.ALT13),
                 Strategy(AndroidPreset.EXP),
                 Strategy(AndroidPreset.ALT_TCP),
                 Strategy(AndroidPreset.ALT_TLS)
             ),
-            StrategyOrder.candidates(null, null).take(7)
+            StrategyOrder.candidates(null, null).take(8)
         )
     }
 
@@ -28,10 +29,11 @@ class ProfilesTest {
         assertEquals(
             listOf(
                 known,
+                Strategy(AndroidPreset.BYEDPI_YOUTUBE),
                 Strategy(AndroidPreset.TPWS),
+                Strategy(AndroidPreset.ALT13),
                 Strategy(AndroidPreset.ALT12),
                 Strategy(AndroidPreset.ALT11),
-                Strategy(AndroidPreset.ALT13),
                 Strategy(AndroidPreset.EXP),
                 Strategy(AndroidPreset.ALT_TCP),
                 Strategy(AndroidPreset.ALT_TLS)
@@ -56,16 +58,26 @@ class ProfilesTest {
         assertEquals(
             listOf(
                 best,
+                Strategy(AndroidPreset.BYEDPI_YOUTUBE),
                 Strategy(AndroidPreset.TPWS),
                 partial,
+                Strategy(AndroidPreset.ALT13),
                 Strategy(AndroidPreset.ALT12),
                 Strategy(AndroidPreset.ALT11),
-                Strategy(AndroidPreset.ALT13),
                 Strategy(AndroidPreset.EXP),
                 Strategy(AndroidPreset.ALT_TCP)
             ),
-            StrategyOrder.candidates(best, null, partial).take(8)
+            StrategyOrder.candidates(best, null, partial).take(9)
         )
+    }
+
+    @Test
+    fun editingACustomCommandInvalidatesItsPreviousAutomaticResult() {
+        val old = Strategy(AndroidPreset.BYEDPI_CUSTOM, command = "-s1")
+        val updated = Strategy(AndroidPreset.BYEDPI_CUSTOM, command = "-s2")
+        val options = StrategyOrder.candidates(old, null, old, updated)
+        assertEquals(updated, options.first())
+        assertFalse(options.contains(old))
     }
 
     @Test

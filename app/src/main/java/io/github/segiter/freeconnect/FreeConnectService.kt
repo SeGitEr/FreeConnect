@@ -34,10 +34,24 @@ class FreeConnectService : VpnService() {
     private data class Session(
         val network: NetworkKind,
         val connection: Network,
+        val profileIdentity: String?,
         val strategy: Strategy,
+        val automatic: Boolean,
+        val recovered: Boolean,
         val relay: Relay,
         val tunnel: Tunnel
     )
+
+    private data class Checks(
+        val https: Map<ServiceTarget, ProbeResult> = emptyMap(),
+        val video: VideoSample? = null
+    ) {
+        val reachable = https.values.count { it is ProbeResult.Reachable }
+        val youtubeVerified = https[ServiceTarget.YOUTUBE] is ProbeResult.Reachable && video?.complete == true
+        val verified = youtubeVerified && reachable == ServiceTarget.entries.size
+        val score = reachable + if (youtubeVerified) ServiceTarget.entries.size + 1 else 0
+        fun summary() = NetworkProbes.summary(https) + (video?.let { " · Тестовое видео ${it.detail}" } ?: "")
+    }
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) { main.post { updateNetwork() } }
@@ -90,7 +104,7 @@ class FreeConnectService : VpnService() {
         super.onDestroy()
     }
 
-    private fun updateNetwork() {
+    private fun updateNetwork(retryFrom: Strategy? = null) {
         if (!wanted) return
         val network = readNetwork(this)
         val wireGuard = profiles.wireGuardSelected
@@ -112,29 +126,31 @@ class FreeConnectService : VpnService() {
                 closeSession()
                 if (network.connection != null) {
                     if (wireGuard) startWireGuard(token, starting)
-                    else startSession(token, network, starting)
+                    else startSession(token, network, starting, retryFrom)
                 }
             }
         }
     }
 
-    private fun startSession(token: Int, network: NetworkChoice, starting: ConnectionState) {
+    private fun startSession(
+        token: Int, network: NetworkChoice, starting: ConnectionState, retryFrom: Strategy?
+    ) {
         val connection = network.connection ?: return
         Runtime.record("Подключение · ${network.kind.title}")
         val selected = profiles.selected(network.kind)
         val options = if (selected == null) {
             StrategyOrder.candidates(
-                profiles.lastSuccessful(network.kind),
+                profiles.lastSuccessful(network.kind, network.profileIdentity),
                 profiles.imported(),
-                profiles.lastPartiallySuccessful(network.kind)
-            ).take(4)
+                profiles.lastPartiallySuccessful(network.kind, network.profileIdentity),
+                profiles.custom()
+            ).filterNot { it == retryFrom }
         } else {
-            listOfNotNull(if (selected == AndroidPreset.IMPORTED) profiles.imported() else Strategy(selected))
+            listOfNotNull(profiles.strategy(selected))
         }
 
         var best: Strategy? = null
-        var results = emptyMap<ServiceTarget, ProbeResult>()
-        var score = 0
+        var checks = Checks()
         var relay: Relay? = null
         var tunnel: Tunnel? = null
 
@@ -142,9 +158,10 @@ class FreeConnectService : VpnService() {
             val baseline = if (selected == null) NetworkProbes.all(connection, null, quick = true) else emptyMap()
             if (token != generation.get()) return
             if (baseline.isNotEmpty()) Runtime.record("Без VPN · ${NetworkProbes.summary(baseline)}")
-            for (index in options.indices) {
+            val stopAt = android.os.SystemClock.elapsedRealtime() + 45000L
+            for (strategy in options) {
                 if (token != generation.get()) return
-                val strategy = options[index]
+                if (android.os.SystemClock.elapsedRealtime() >= stopAt) break
                 publish(token, starting.copy(strategy = strategy, checking = selected == null))
                 try {
                     relay = newRelay(token, strategy)
@@ -156,16 +173,19 @@ class FreeConnectService : VpnService() {
                     best = strategy
                     break
                 }
-                val measured = NetworkProbes.all(connection, relay.port, quick = true)
+                val https = NetworkProbes.all(connection, relay.port, quick = true)
                 if (token != generation.get()) return
-                val count = measured.values.count { it is ProbeResult.Reachable }
-                Runtime.record("${strategy.title} · ${NetworkProbes.summary(measured)}")
-                if (count > score || results.isEmpty()) results = measured
-                if (count > score) {
+                val video = if (https[ServiceTarget.YOUTUBE] is ProbeResult.Reachable) {
+                    NetworkProbes.videoSample(connection, relay.port)
+                } else null
+                val measured = Checks(https, video)
+                if (token != generation.get()) return
+                Runtime.record("${strategy.title} · ${measured.summary()}")
+                if (measured.score > checks.score) {
                     best = strategy
-                    score = count
                 }
-                if (count == ServiceTarget.entries.size) break
+                if (measured.score > checks.score || checks.https.isEmpty()) checks = measured
+                if (measured.verified) break
                 relay.close()
                 relay = null
             }
@@ -173,6 +193,8 @@ class FreeConnectService : VpnService() {
             val strategy = best ?: run {
                 val reason = if (options.isEmpty()) {
                     "Профиль недоступен для этой сети"
+                } else if (selected != null) {
+                    "Не удалось запустить ${options.first().engine}. Проверь выбранный профиль."
                 } else {
                     val direct = baseline
                     if (direct.values.any { it is ProbeResult.Reachable }) {
@@ -181,7 +203,7 @@ class FreeConnectService : VpnService() {
                         "HTTPS недоступен напрямую и через прокси"
                     }
                 }
-                fail(token, starting.copy(probes = results), reason)
+                fail(token, starting.copy(probes = checks.https, video = checks.video), reason)
                 return
             }
             val chosenRelay = relay ?: newRelay(token, strategy).also { relay = it }
@@ -201,15 +223,18 @@ class FreeConnectService : VpnService() {
             }
             if (token != generation.get()) return
 
-            session = Session(network.kind, connection, strategy, chosenRelay, tunnel)
+            session = Session(
+                network.kind, connection, network.profileIdentity, strategy,
+                selected == null, retryFrom != null, chosenRelay, tunnel
+            )
             relay = null
             tunnel = null
             val active = ConnectionState(Phase.ACTIVE, network.kind, strategy,
-                checking = selected != null, probes = results)
+                checking = selected != null, probes = checks.https, video = checks.video)
             publish(token, active)
             Runtime.record("VPN активен · ${strategy.title}")
             if (selected == null) {
-                profiles.rememberResult(network.kind, strategy, score)
+                rememberChecks(session!!, checks)
             } else {
                 checkSession(token, active, session!!)
             }
@@ -286,9 +311,22 @@ class FreeConnectService : VpnService() {
         ))
     }
 
-    private fun newRelay(token: Int, strategy: Strategy) = Relay(this, strategy) { ended ->
+    private fun newRelay(token: Int, strategy: Strategy) = Relay.open(this, strategy) { ended ->
         commands.execute {
-            if (session?.relay === ended) fail(token, Runtime.state, "Локальный прокси остановился")
+            val active = session
+            if (active?.relay === ended) {
+                if (active.automatic && !active.recovered) restartAuto(token, active.strategy)
+                else fail(token, Runtime.state, "${active.strategy.engine} остановился")
+            }
+        }
+    }
+
+    private fun restartAuto(token: Int, previous: Strategy) {
+        main.post {
+            if (token != generation.get() || !wanted) return@post
+            Runtime.record("${previous.title} · повторный подбор после сбоя")
+            observedNetwork = null
+            updateNetwork(retryFrom = previous)
         }
     }
 
@@ -336,10 +374,20 @@ class FreeConnectService : VpnService() {
     private fun checkSession(token: Int, current: ConnectionState, active: Session) {
         val results = NetworkProbes.all(active.connection, active.relay.port)
         if (token != generation.get()) return
-        val successful = results.values.count { it is ProbeResult.Reachable }
-        profiles.rememberResult(active.network, active.strategy, successful)
-        Runtime.record("Через прокси · ${NetworkProbes.summary(results)}")
-        publish(token, current.copy(checking = false, probes = results))
+        val checks = Checks(results, NetworkProbes.videoSample(active.connection, active.relay.port))
+        if (token != generation.get()) return
+        rememberChecks(active, checks)
+        Runtime.record("Через прокси · ${checks.summary()}")
+        publish(token, current.copy(checking = false, probes = results, video = checks.video))
+        if (active.automatic && (checks.reachable == 0 || current.video?.complete == true && !checks.youtubeVerified)) {
+            restartAuto(token, active.strategy)
+        }
+    }
+
+    private fun rememberChecks(session: Session, checks: Checks) {
+        profiles.rememberResult(
+            session.network, session.profileIdentity, session.strategy, checks.reachable, checks.verified
+        )
     }
 
     private fun beginForeground() {

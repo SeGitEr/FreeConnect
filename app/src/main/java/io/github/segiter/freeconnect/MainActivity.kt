@@ -17,10 +17,13 @@ import android.net.Network
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.text.InputFilter
+import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.view.WindowInsets
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -34,6 +37,7 @@ class MainActivity : Activity() {
     private val directChecks = Executors.newSingleThreadExecutor()
     private var directBusy = false
     private var directResults = emptyMap<ServiceTarget, ProbeResult>()
+    private var directVideo: VideoSample? = null
     private var directNetwork: Network? = null
     private val listener: () -> Unit = { render() }
     private var networkListening = false
@@ -49,6 +53,7 @@ class MainActivity : Activity() {
     private lateinit var profileButton: Button
     private lateinit var checkButton: Button
     private lateinit var probeCaption: TextView
+    private lateinit var videoStatus: TextView
     private val probeLabels = mutableMapOf<ServiceTarget, TextView>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -132,7 +137,7 @@ class MainActivity : Activity() {
         profile.addView(action("Импорт профиля") { pickImportFormat() }, blockParams(4))
         page.addView(profile, blockParams(14))
 
-        val services = card("Проверка HTTPS")
+        val services = card("Проверка подключения")
         probeCaption = label("", 13, palette.muted)
         services.addView(probeCaption, blockParams(4))
         ServiceTarget.entries.forEach { target ->
@@ -144,6 +149,8 @@ class MainActivity : Activity() {
             service.addView(probeLabels.getValue(target))
             services.addView(service, blockParams())
         }
+        videoStatus = label("", 13, palette.muted)
+        services.addView(videoStatus, blockParams(4))
         checkButton = action("Проверить") { startCheck() }
         services.addView(checkButton, blockParams(4))
         page.addView(services, blockParams(14))
@@ -162,6 +169,11 @@ class MainActivity : Activity() {
         } else {
             currentNetwork.kind
         }
+        val activeTitle = current.strategy?.let { strategy ->
+            if (strategy.arguments == null && strategy.preset != AndroidPreset.TPWS) {
+                "${strategy.engine} · ${strategy.title}"
+            } else strategy.title
+        } ?: "Локальный профиль"
         networkLabel.text = network.title
         stateLabel.text = when (current.phase) {
             Phase.OFF -> "Отключено"
@@ -177,10 +189,10 @@ class MainActivity : Activity() {
             current.wireGuard && current.phase == Phase.ACTIVE -> "WireGuard · ожидаем ответ сервера"
             current.wireGuard || profiles.wireGuardSelected -> "WireGuard"
             current.phase == Phase.ACTIVE && current.checking ->
-                "${current.strategy?.title ?: "Локальный профиль"} · проверка сервисов"
+                "$activeTitle · проверка сервисов"
             current.phase == Phase.ACTIVE && current.probes.isNotEmpty() ->
-                "${current.strategy?.title ?: "Локальный профиль"} · доступ $reachableCount/${ServiceTarget.entries.size}"
-            else -> current.strategy?.title ?: "Локальное подключение"
+                "$activeTitle · HTTPS $reachableCount/${ServiceTarget.entries.size}"
+            else -> current.strategy?.let { activeTitle } ?: "Локальное подключение"
         }
         power.text = when (current.phase) {
             Phase.ACTIVE, Phase.STARTING -> "Отключить"
@@ -190,7 +202,7 @@ class MainActivity : Activity() {
         power.isEnabled = current.phase != Phase.STOPPING
 
         val preset = profiles.selected(network)
-        val saved = profiles.lastSuccessful(network)
+        val saved = profiles.lastSuccessful(network, currentNetwork.profileIdentity)
         profileButton.text = if (profiles.wireGuardSelected) {
             "WireGuard"
         } else {
@@ -220,6 +232,13 @@ class MainActivity : Activity() {
                 else -> palette.warning
             })
         }
+        val video = if (current.phase == Phase.ACTIVE || current.phase == Phase.ERROR) current.video
+            else if (current.phase == Phase.OFF && directNetwork == currentNetwork.connection) directVideo
+            else null
+        videoStatus.visibility = if (current.wireGuard && current.phase == Phase.ACTIVE) View.GONE else View.VISIBLE
+        videoStatus.text = "Тестовое видео · " + (video?.detail
+            ?: if (current.checking || directBusy) "проверяем…" else "ожидает проверки")
+        videoStatus.setTextColor(if (video?.complete == true) palette.accent else palette.muted)
         checkButton.isEnabled = !current.checking && !directBusy &&
             (network != NetworkKind.OFFLINE || current.wireGuard && current.phase == Phase.ACTIVE) &&
             current.phase != Phase.STARTING && current.phase != Phase.STOPPING
@@ -264,7 +283,7 @@ class MainActivity : Activity() {
         val kind = readNetwork(this).kind
         if (kind == NetworkKind.OFFLINE) return
         val presets = listOf(null) + AndroidPreset.entries.filter {
-            it != AndroidPreset.IMPORTED || profiles.imported() != null
+            profiles.strategy(it) != null
         }
         val labels = presets.map { it?.title ?: "Автоматически" }.toMutableList()
         val remote = if (wireGuardProfile.exists()) labels.size else -1
@@ -280,8 +299,67 @@ class MainActivity : Activity() {
                 }
                 render()
             }
+            .setNeutralButton("Своя команда") { _, _ -> editByeDpi() }
             .setNegativeButton("Отмена", null)
             .show()
+    }
+
+    private fun editByeDpi() {
+        val input = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            minLines = 3
+            maxLines = 6
+            filters = arrayOf(InputFilter.LengthFilter(ByeDpiArguments.maxLength))
+            setText(profiles.custom()?.command ?: ByeDpiArguments.youtube)
+        }
+        val content = column().apply {
+            setPadding(dp(20), 0, dp(20), 0)
+            addView(input, blockParams())
+        }
+        val dialog = AlertDialog.Builder(this).setTitle("Команда ByeDPI")
+            .setView(content)
+            .setNegativeButton("Отмена", null)
+            .setPositiveButton("Сохранить и выбрать", null)
+            .create()
+        dialog.setOnShowListener {
+            val save = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            save.setOnClickListener {
+                val command = input.text.toString().trim()
+                val args = runCatching { ByeDpiArguments.parse(command) }.getOrNull()
+                if (args == null) {
+                    input.error = "Проверь параметры. Адрес прокси и порт назначает FreeConnect."
+                    return@setOnClickListener
+                }
+                input.isEnabled = false
+                save.isEnabled = false
+                directChecks.execute {
+                    val valid = runCatching { SocksProcess.byeDpi(this, args).use { it.isRunning() } }
+                        .getOrDefault(false)
+                    runOnUiThread {
+                        if (isDestroyed || !dialog.isShowing) return@runOnUiThread
+                        if (!valid) {
+                            input.isEnabled = true
+                            save.isEnabled = true
+                            input.error = "Движок отклонил команду. Проверь значения параметров."
+                            return@runOnUiThread
+                        }
+                        profiles.saveCustom(command)
+                        val network = readNetwork(this).kind
+                        if (network != NetworkKind.OFFLINE) {
+                            profiles.rememberMode(network, AndroidPreset.BYEDPI_CUSTOM)
+                            profiles.wireGuardSelected = false
+                            if (Runtime.state.phase in listOf(Phase.ACTIVE, Phase.STARTING)) {
+                                service(FreeConnectService.RECONFIGURE)
+                            }
+                        }
+                        dialog.dismiss()
+                        render()
+                    }
+                }
+            }
+        }
+        dialog.show()
     }
 
     private fun startCheck() {
@@ -292,16 +370,20 @@ class MainActivity : Activity() {
         val network = readNetwork(this).connection ?: return
         directBusy = true
         directResults = emptyMap()
+        directVideo = null
         directNetwork = network
         render()
         directChecks.execute {
             val results = runCatching { NetworkProbes.all(network, null) }.getOrDefault(emptyMap())
+            val video = runCatching { NetworkProbes.videoSample(network, null) }.getOrNull()
             runOnUiThread {
                 if (isDestroyed) return@runOnUiThread
                 directResults = results
+                directVideo = video
                 directBusy = false
                 if (Runtime.state.phase == Phase.ERROR) Runtime.publish(ConnectionState())
                 if (results.isNotEmpty()) Runtime.record("Без VPN · ${NetworkProbes.summary(results)}")
+                if (video != null) Runtime.record("Без VPN · Тестовое видео ${video.detail}")
                 render()
             }
         }

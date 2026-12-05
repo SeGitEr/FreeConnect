@@ -25,7 +25,18 @@ internal class NativeEngine(private val ready: () -> Unit = {}) {
     fun onTunnelReady() = ready()
 }
 
-internal class Relay(context: Context, strategy: Strategy, onExit: (Relay) -> Unit) : Closeable {
+internal interface Relay : Closeable {
+    val port: Int
+    fun isRunning(): Boolean
+
+    companion object {
+        fun open(context: Context, strategy: Strategy, onExit: (Relay) -> Unit): Relay =
+            strategy.arguments?.let { SocksProcess.byeDpi(context, ByeDpiArguments.parse(it), onExit) }
+                ?: NativeRelay(context, strategy, onExit)
+    }
+}
+
+private class NativeRelay(context: Context, strategy: Strategy, onExit: (Relay) -> Unit) : Relay {
     private val engine = NativeEngine()
     private val guard = Any()
     private var running = true
@@ -33,7 +44,7 @@ internal class Relay(context: Context, strategy: Strategy, onExit: (Relay) -> Un
     private val descriptor: Int
     private val nativePort: Int
     @Volatile private var bridge: TpwsBridge? = null
-    val port: Int get() = bridge?.port ?: nativePort
+    override val port: Int get() = bridge?.port ?: nativePort
     private val worker: Thread
 
     init {
@@ -79,7 +90,7 @@ internal class Relay(context: Context, strategy: Strategy, onExit: (Relay) -> Un
         worker.join(3000)
     }
 
-    fun isRunning(): Boolean = synchronized(guard) { running && (bridge?.isRunning() != false) }
+    override fun isRunning(): Boolean = synchronized(guard) { running && (bridge?.isRunning() != false) }
 
     private companion object {
         val inUse = AtomicBoolean()

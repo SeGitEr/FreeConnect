@@ -4,8 +4,9 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import java.security.MessageDigest
 
-data class NetworkChoice(val connection: Network?, val kind: NetworkKind)
+data class NetworkChoice(val connection: Network?, val kind: NetworkKind, val profileIdentity: String? = null)
 
 fun readNetwork(context: Context): NetworkChoice {
     val manager = context.getSystemService(ConnectivityManager::class.java)
@@ -26,5 +27,16 @@ fun readNetwork(context: Context): NetworkChoice {
         capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> NetworkKind.CELLULAR
         else -> NetworkKind.OTHER
     }
-    return NetworkChoice(network, kind)
+    val identity = if (kind == NetworkKind.WIFI) {
+        val links = manager.getLinkProperties(network)
+        val gateways = links?.routes.orEmpty().filter { it.isDefaultRoute }
+            .mapNotNull { it.gateway?.takeUnless { gateway -> gateway.isAnyLocalAddress }?.hostAddress }
+        if (gateways.isEmpty()) null else {
+            val networkDetails = (gateways + links?.dnsServers.orEmpty().map { it.hostAddress })
+                .distinct().sorted().joinToString("|")
+            MessageDigest.getInstance("SHA-256").digest(networkDetails.toByteArray())
+                .take(12).joinToString("") { "%02x".format(it) }
+        }
+    } else null
+    return NetworkChoice(network, kind, identity)
 }
