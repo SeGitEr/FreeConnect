@@ -8,7 +8,7 @@ import java.security.MessageDigest
 
 data class NetworkChoice(val connection: Network?, val kind: NetworkKind, val profileIdentity: String? = null)
 
-fun readNetwork(context: Context): NetworkChoice {
+fun readNetwork(context: Context, previous: Network? = null): NetworkChoice {
     val manager = context.getSystemService(ConnectivityManager::class.java)
     fun usable(network: Network): NetworkCapabilities? = manager.getNetworkCapabilities(network)
         ?.takeIf { it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
@@ -17,6 +17,8 @@ fun readNetwork(context: Context): NetworkChoice {
     val primary = manager.activeNetwork
     @Suppress("DEPRECATION")
     val network = primary?.takeIf { usable(it) != null }
+        // While Android switches the default to the VPN, the physical network can still be usable.
+        ?: previous?.takeIf { usable(it) != null }
         ?: manager.allNetworks.firstOrNull {
             usable(it)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
         }

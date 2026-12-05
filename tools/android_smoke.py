@@ -159,6 +159,8 @@ def verify_upgrade(baseline, apk, expect_success=False):
     assert adb(*preferences) == before, "Upgrade changed the existing network preferences"
     if update.returncode == 0:
         assert "versionCode=8 " in adb("shell", "dumpsys", "package", PACKAGE)
+        launch()
+        wait_for("ALT · Разбиение TCP")
         name = "Matching test certificates" if expect_success else "Published certificates"
         print(f"{name}: 1.4.0 upgraded in place with preferences intact", flush=True)
     else:
@@ -423,5 +425,12 @@ if __name__ == "__main__":
     try:
         main()
     except Exception:
-        subprocess.run(["adb", "logcat", "-b", "crash", "-d", "-t", "100"], check=False, timeout=15)
+        try:
+            print("Failure screen:", visible(screen()), flush=True)
+            for line in adb("shell", "dumpsys", "connectivity").splitlines():
+                if re.search(r"Active default network|NetworkAgentInfo|NetworkInterface", line):
+                    print(line[:400], flush=True)
+            subprocess.run(["adb", "logcat", "-b", "crash", "-d", "-t", "100"], check=False, timeout=15)
+        except Exception as diagnostic_error:
+            print("Failure diagnostics unavailable:", diagnostic_error, flush=True)
         raise

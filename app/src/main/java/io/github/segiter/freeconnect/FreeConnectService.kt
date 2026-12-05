@@ -80,10 +80,7 @@ class FreeConnectService : VpnService() {
             }
             STOP -> stopRequest()
             CHECK -> checkRequest()
-            RECONFIGURE -> if (wanted) {
-                observedNetwork = null
-                updateNetwork()
-            }
+            RECONFIGURE -> if (wanted) updateNetwork(force = true)
         }
         return START_NOT_STICKY
     }
@@ -104,13 +101,13 @@ class FreeConnectService : VpnService() {
         super.onDestroy()
     }
 
-    private fun updateNetwork(retryFrom: Strategy? = null) {
+    private fun updateNetwork(retryFrom: Strategy? = null, force: Boolean = false) {
         if (!wanted) return
-        val network = readNetwork(this)
+        val network = readNetwork(this, observedNetwork?.connection)
         val wireGuard = profiles.wireGuardSelected
         // WireGuard's protected sockets follow changes to the underlying network.
-        if (wireGuard && observedNetwork?.connection != null) return
-        if (network == observedNetwork) return
+        if (!force && wireGuard && observedNetwork?.connection != null) return
+        if (!force && network.connection == observedNetwork?.connection && network.kind == observedNetwork?.kind) return
         observedNetwork = network
 
         val token = generation.incrementAndGet()
@@ -195,6 +192,8 @@ class FreeConnectService : VpnService() {
                     "Профиль недоступен для этой сети"
                 } else if (selected != null) {
                     "Не удалось запустить ${options.first().engine}. Проверь выбранный профиль."
+                } else if (checks.https.isEmpty()) {
+                    "Не удалось запустить ни один локальный профиль"
                 } else {
                     val direct = baseline
                     if (direct.values.any { it is ProbeResult.Reachable }) {
@@ -325,8 +324,7 @@ class FreeConnectService : VpnService() {
         main.post {
             if (token != generation.get() || !wanted) return@post
             Runtime.record("${previous.title} · повторный подбор после сбоя")
-            observedNetwork = null
-            updateNetwork(retryFrom = previous)
+            updateNetwork(retryFrom = previous, force = true)
         }
     }
 

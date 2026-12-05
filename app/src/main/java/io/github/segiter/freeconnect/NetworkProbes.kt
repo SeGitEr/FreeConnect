@@ -11,6 +11,7 @@ import java.net.Proxy
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.concurrent.Callable
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
@@ -133,6 +134,8 @@ object NetworkProbes {
             result.get()
         } catch (_: TimeoutException) {
             result.get().copy(elapsedMillis = elapsedSince(started), issue = "тайм-аут")
+        } catch (_: ExecutionException) {
+            result.get().copy(elapsedMillis = elapsedSince(started), issue = "данные недоступны")
         } finally {
             worker.shutdownNow()
         }
