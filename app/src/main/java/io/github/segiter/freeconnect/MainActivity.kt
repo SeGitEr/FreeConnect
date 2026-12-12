@@ -367,14 +367,18 @@ class MainActivity : Activity() {
             service(FreeConnectService.CHECK)
             return
         }
-        val network = readNetwork(this).connection ?: return
+        val choice = readNetwork(this)
+        val network = choice.connection ?: return
         directBusy = true
         directResults = emptyMap()
         directVideo = null
         directNetwork = network
         render()
         directChecks.execute {
-            val results = runCatching { NetworkProbes.all(network, null) }.getOrDefault(emptyMap())
+            val diagnostics = runCatching {
+                NetworkProbes.diagnostics(network, null, includeVideoServers = true)
+            }.getOrNull()
+            val results = diagnostics?.services.orEmpty()
             val video = runCatching { NetworkProbes.videoSample(network, null) }.getOrNull()
             runOnUiThread {
                 if (isDestroyed) return@runOnUiThread
@@ -384,6 +388,9 @@ class MainActivity : Activity() {
                 if (Runtime.state.phase == Phase.ERROR) Runtime.publish(ConnectionState())
                 if (results.isNotEmpty()) Runtime.record("Без VPN · ${NetworkProbes.summary(results)}")
                 if (video != null) Runtime.record("Без VPN · Тестовое видео ${video.detail}")
+                if (diagnostics?.videoServers?.isNotEmpty() == true) {
+                    Runtime.record("Видеосерверы YouTube · без VPN · ${choice.kind.title} · ${diagnostics.videoSummary}")
+                }
                 render()
             }
         }

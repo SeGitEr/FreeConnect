@@ -11,7 +11,7 @@ data class VideoSample(val parts: Int, val elapsedMillis: Long, val issue: Strin
 }
 
 internal object PartialVideoResponse {
-    fun read(input: InputStream, start: Int, size: Int) {
+    fun read(input: InputStream, start: Int, size: Int, onBody: () -> Unit = {}) {
         if (ProbeResult.fromStatusLine(readLine(input)) != ProbeResult.Reachable(206)) {
             throw IOException("Сервер не вернул диапазон видео")
         }
@@ -19,7 +19,7 @@ internal object PartialVideoResponse {
         repeat(64) {
             val line = readLine(input)
             if (line.isEmpty()) {
-                readBody(input, headers, start, size)
+                readBody(input, headers, start, size, onBody)
                 return
             }
             headers[line.substringBefore(':').lowercase()] = line.substringAfter(':').trim()
@@ -27,7 +27,9 @@ internal object PartialVideoResponse {
         throw IOException("Слишком много заголовков")
     }
 
-    private fun readBody(input: InputStream, headers: Map<String, String>, start: Int, size: Int) {
+    private fun readBody(
+        input: InputStream, headers: Map<String, String>, start: Int, size: Int, onBody: () -> Unit
+    ) {
         val end = start + size - 1
         val prefix = "bytes $start-$end/"
         val range = headers["content-range"].orEmpty()
@@ -38,6 +40,7 @@ internal object PartialVideoResponse {
         ) {
             throw IOException("Неожиданный диапазон видео")
         }
+        onBody()
         val buffer = ByteArray(8192)
         var remaining = size
         while (remaining > 0) {

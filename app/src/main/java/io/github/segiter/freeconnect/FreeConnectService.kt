@@ -309,7 +309,9 @@ class FreeConnectService : VpnService() {
         connectivity.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
     }
 
-    private fun checkWireGuard(token: Int, current: ConnectionState, active: WireGuardConnection) {
+    private fun checkWireGuard(
+        token: Int, current: ConnectionState, active: WireGuardConnection, includeVideoServers: Boolean = false
+    ) {
         var network = activeVpnNetwork()
         repeat(10) {
             if (token != generation.get()) return
@@ -320,16 +322,20 @@ class FreeConnectService : VpnService() {
         }
         val connection = network
         val routes = connection?.let { connectivity.getLinkProperties(it)?.routes }.orEmpty()
-        val results = if (connection != null && routes.isNotEmpty()) {
-            NetworkProbes.all(connection, null) { address -> routes.any { it.matches(address) } }
-        } else {
-            emptyMap()
-        }
+        val diagnostics = if (connection != null && routes.isNotEmpty()) {
+            NetworkProbes.diagnostics(connection, null, includeVideoServers = includeVideoServers) { address ->
+                routes.any { it.matches(address) }
+            }
+        } else null
+        val results = diagnostics?.services.orEmpty()
         if (token != generation.get()) return
         val handshake = active.hasRecentHandshake()
         val status = if (handshake) "Сервер WireGuard ответил" else "Ожидаем ответ сервера WireGuard"
         Runtime.record(status)
         if (results.isNotEmpty()) Runtime.record("Через WireGuard · ${NetworkProbes.summary(results)}")
+        if (diagnostics?.videoServers?.isNotEmpty() == true) {
+            Runtime.record("Видеосерверы YouTube · WireGuard · ${current.network.title} · ${diagnostics.videoSummary}")
+        }
         val error = if (results.isEmpty()) "Профиль WireGuard не направляет FreeConnect через туннель" else null
         publish(token, current.copy(
             checking = false, probes = results, wireGuardHandshake = handshake, error = error
@@ -402,24 +408,31 @@ class FreeConnectService : VpnService() {
             val remote = wireGuardSession
             if (remote != null) {
                 try {
-                    checkWireGuard(token, current, remote)
+                    checkWireGuard(token, current, remote, includeVideoServers = true)
                 } catch (_: Exception) {
                     publish(token, current.copy(checking = false, error = "Проверка WireGuard прервана"))
                 }
             } else {
-                session?.let { checkSession(token, current, it) }
+                session?.let { checkSession(token, current, it, includeVideoServers = true) }
             }
         }
     }
 
-    private fun checkSession(token: Int, current: ConnectionState, active: Session) {
-        val results = NetworkProbes.all(active.connection, active.relay.port)
+    private fun checkSession(
+        token: Int, current: ConnectionState, active: Session, includeVideoServers: Boolean = false
+    ) {
+        val diagnostics = NetworkProbes.diagnostics(
+            active.connection, active.relay.port, includeVideoServers = includeVideoServers
+        )
         if (token != generation.get()) return
-        val checks = Checks(results, NetworkProbes.videoSample(active.connection, active.relay.port))
+        val checks = Checks(diagnostics.services, NetworkProbes.videoSample(active.connection, active.relay.port))
         if (token != generation.get()) return
         rememberChecks(active, checks)
         Runtime.record("Через прокси · ${checks.summary()}")
-        publish(token, current.copy(checking = false, probes = results, video = checks.video))
+        if (diagnostics.videoServers.isNotEmpty()) {
+            Runtime.record("Видеосерверы YouTube · ${active.network.title} · ${active.strategy.title} · ${diagnostics.videoSummary}")
+        }
+        publish(token, current.copy(checking = false, probes = checks.https, video = checks.video))
     }
 
     private fun rememberChecks(session: Session, checks: Checks) {

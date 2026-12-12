@@ -28,7 +28,7 @@ enum class ServiceTarget(val label: String, val host: String, val path: String) 
 
 enum class ProbeStage(val label: String) {
     DNS("DNS"), ROUTE("Маршрут"), TCP("TCP"), PROXY("Прокси"), SOCKS("SOCKS5"),
-    UPSTREAM("TCP через прокси"), TLS("TLS"), HTTP("HTTP"), CHECK("Проверка")
+    UPSTREAM("TCP через прокси"), TLS("TLS"), HTTP("HTTP"), DATA("Данные"), CHECK("Проверка")
 }
 
 sealed interface ProbeResult {
@@ -60,6 +60,15 @@ sealed interface ProbeResult {
     }
 }
 
+internal data class NetworkDiagnostics(
+    val services: Map<ServiceTarget, ProbeResult>,
+    val videoServers: Map<String, ProbeResult> = emptyMap()
+) {
+    val videoSummary get() = videoServers.entries.joinToString(", ") { (host, result) ->
+        "$host ${result.detail}"
+    }
+}
+
 object NetworkProbes {
     private val tls = SSLSocketFactory.getDefault() as SSLSocketFactory
     private const val attemptTimeout = 3200
@@ -75,19 +84,38 @@ object NetworkProbes {
         port: Int?,
         quick: Boolean = false,
         routed: (InetAddress) -> Boolean = { true }
-    ): Map<ServiceTarget, ProbeResult> {
-        val workers = Executors.newFixedThreadPool(ServiceTarget.entries.size)
+    ): Map<ServiceTarget, ProbeResult> = diagnostics(network, port, quick, routed = routed).services
+
+    internal fun diagnostics(
+        network: Network,
+        port: Int?,
+        quick: Boolean = false,
+        includeVideoServers: Boolean = false,
+        routed: (InetAddress) -> Boolean = { true }
+    ): NetworkDiagnostics {
+        val endpoints = ServiceTarget.entries.associate { it.host to it.path }.toMutableMap()
+        val mediaHosts = if (includeVideoServers) {
+            listOf("redirector.googlevideo.com", "manifest.googlevideo.com")
+        } else emptyList()
+        for (host in mediaHosts) endpoints[host] = "/"
+        val workers = Executors.newFixedThreadPool(endpoints.size)
         return try {
-            val targets = ServiceTarget.entries.associateWith { Progress() }
+            val targets = endpoints.keys.associateWith { Progress() }
             val jobs = workers.invokeAll(
-                targets.map { (target, progress) -> Callable { check(target, network, port, progress, routed, quick) } },
+                targets.map { (host, progress) ->
+                    Callable { check(host, endpoints.getValue(host), network, port, progress, routed, quick) }
+                },
                 if (quick) 5L else totalTimeout,
                 TimeUnit.SECONDS
             )
-            targets.entries.zip(jobs).associate { (entry, job) ->
+            val results = targets.entries.zip(jobs).associate { (entry, job) ->
                 entry.key to if (job.isCancelled) ProbeResult.Failure(entry.value.stage, timeout = true)
                     else runCatching { job.get() }.getOrDefault(ProbeResult.Failure(ProbeStage.CHECK))
             }
+            NetworkDiagnostics(
+                ServiceTarget.entries.associateWith { results.getValue(it.host) },
+                mediaHosts.associateWith { results.getValue(it) }
+            )
         } finally {
             workers.shutdownNow()
         }
@@ -109,6 +137,7 @@ object NetworkProbes {
         val started = System.nanoTime()
         val worker = Executors.newSingleThreadExecutor()
         val result = AtomicReference(VideoSample(0, 0))
+        val progress = Progress()
         return try {
             val check = worker.submit {
                 var parts = 0
@@ -117,23 +146,23 @@ object NetworkProbes {
                     val address = addresses.firstOrNull { it is Inet4Address }
                         ?: addresses.firstOrNull() ?: throw IOException("DNS")
                     for (start in listOf(0, size)) {
-                        response(host, path, network, address, port, Progress(), 3000,
+                        response(host, path, network, address, port, progress, 3000,
                             "bytes=$start-${start + size - 1}") { input ->
-                            PartialVideoResponse.read(input, start, size)
+                            PartialVideoResponse.read(input, start, size) { progress.stage = ProbeStage.DATA }
                         }
                         parts++
                         result.set(VideoSample(parts, elapsedSince(started)))
                     }
                 } catch (_: SocketTimeoutException) {
-                    result.set(VideoSample(parts, elapsedSince(started), "тайм-аут"))
+                    result.set(VideoSample(parts, elapsedSince(started), "${progress.stage.label} · тайм-аут"))
                 } catch (_: IOException) {
-                    result.set(VideoSample(parts, elapsedSince(started), "данные недоступны"))
+                    result.set(VideoSample(parts, elapsedSince(started), "${progress.stage.label} · ошибка"))
                 }
             }
             check.get(7, TimeUnit.SECONDS)
             result.get()
         } catch (_: TimeoutException) {
-            result.get().copy(elapsedMillis = elapsedSince(started), issue = "тайм-аут")
+            result.get().copy(elapsedMillis = elapsedSince(started), issue = "${progress.stage.label} · тайм-аут")
         } catch (_: ExecutionException) {
             result.get().copy(elapsedMillis = elapsedSince(started), issue = "данные недоступны")
         } finally {
@@ -144,7 +173,8 @@ object NetworkProbes {
     private fun elapsedSince(start: Long) = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
 
     private fun check(
-        target: ServiceTarget,
+        host: String,
+        path: String,
         network: Network,
         port: Int?,
         progress: Progress,
@@ -152,7 +182,7 @@ object NetworkProbes {
         quick: Boolean
     ): ProbeResult {
         val resolved = try {
-            network.getAllByName(target.host).toList().distinct()
+            network.getAllByName(host).toList().distinct()
         } catch (_: IOException) {
             return ProbeResult.Failure(ProbeStage.DNS)
         }
@@ -164,7 +194,7 @@ object NetworkProbes {
         var failure: ProbeResult.Failure? = null
         for (address in candidates) {
             if (Thread.currentThread().isInterrupted) break
-            val result = checkAddress(target, network, address, port, progress, if (quick) 2000 else attemptTimeout)
+            val result = checkAddress(host, path, network, address, port, progress, if (quick) 2000 else attemptTimeout)
             if (result !is ProbeResult.Failure) return result
             if (failure == null || result.stage >= failure.stage) failure = result
         }
@@ -172,10 +202,11 @@ object NetworkProbes {
     }
 
     private fun checkAddress(
-        target: ServiceTarget, network: Network, address: InetAddress, port: Int?, progress: Progress, timeout: Int
+        host: String, path: String, network: Network, address: InetAddress, port: Int?,
+        progress: Progress, timeout: Int
     ): ProbeResult {
         return try {
-            response(target.host, target.path, network, address, port, progress, timeout) { input ->
+            response(host, path, network, address, port, progress, timeout) { input ->
                 ProbeResult.fromStatusLine(readLine(input, 256))
             }
         } catch (_: SocketTimeoutException) {
