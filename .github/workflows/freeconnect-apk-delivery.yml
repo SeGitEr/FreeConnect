@@ -1,4 +1,4 @@
-name: Deliver verified FreeConnect 1.5.1 APK
+name: Deliver verified FreeConnect 1.5.2 APK
 
 on:
   push:
@@ -11,16 +11,16 @@ permissions:
 jobs:
   attach-apk:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 17
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      RUN_ID: '47526720732'
-      APK_COMMIT: 95d10b0f4f74f02635e0e081d79630a2737c3374
+      RUN_ID: '48951956508'
+      APK_COMMIT: abd83c79151b70687e65a8defb63934ac9bd5f48
     steps:
       - name: Confirm the source commit and successful CI
         run: |
-          for attempt in {1..25}; do
+          for attempt in {1..48}; do
             read -r sha status conclusion < <(
               gh api "repos/$GH_REPO/actions/runs/$RUN_ID" --jq '[.head_sha, .status, .conclusion] | @tsv'
             ) || exit 1
@@ -35,12 +35,12 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '47526720732'
-          name: FreeConnect-1.5.1-95d10b0f4f74f02635e0e081d79630a2737c3374
+          run-id: '48951956508'
+          name: FreeConnect-1.5.2-abd83c79151b70687e65a8defb63934ac9bd5f48
           path: dist/
       - name: Verify and attach the APK to the draft release
         run: |
           cd dist
           sha256sum --check SHA256SUMS
-          test "$(gh release view v1.5.1-test --json isDraft --jq .isDraft)" = true
-          gh release upload v1.5.1-test FreeConnect-1.5.1-debug.apk SHA256SUMS
+          test "$(gh release view v1.5.2-test --json isDraft --jq .isDraft)" = true
+          gh release upload v1.5.2-test FreeConnect-1.5.2-debug.apk SHA256SUMS
