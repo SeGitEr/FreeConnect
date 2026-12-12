@@ -150,12 +150,11 @@ class FreeConnectService : VpnService() {
         val selected = profiles.selected(network.kind)
         val sameProfile = recovery?.takeIf { it.step == RecoveryStep.SAME_PROFILE }?.strategy
         val selecting = selected == null && sameProfile == null
-        val last = profiles.lastSuccessful(network.kind, network.profileIdentity)
         val options = when {
             sameProfile != null -> listOf(sameProfile)
             selected != null -> listOfNotNull(profiles.strategy(selected))
             else -> StrategyOrder.candidates(
-                last,
+                profiles.lastSuccessful(network.kind, network.profileIdentity),
                 profiles.imported(),
                 profiles.lastPartiallySuccessful(network.kind, network.profileIdentity),
                 profiles.custom(),
@@ -204,7 +203,7 @@ class FreeConnectService : VpnService() {
                     best = strategy
                 }
                 if (measured.score > checks.score || checks.https.isEmpty()) checks = measured
-                val selectionComplete = checks.verified && (strategy == last || priority.isEmpty())
+                val selectionComplete = checks.verified && priority.isEmpty()
                 if (selectionComplete && strategy == best) break
                 relay.close()
                 relay = null
