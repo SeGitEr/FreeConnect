@@ -15,8 +15,8 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      RUN_ID: '48955693274'
-      APK_COMMIT: a491773b6d7779d0c5e573ef3005112f2469a47d
+      RUN_ID: '48956484087'
+      APK_COMMIT: 798bead6304117649a09af394c2118e06182bd7b
     steps:
       - uses: actions/checkout@v4
       - name: Confirm the source commit and successful CI
@@ -36,8 +36,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '48955693274'
-          name: FreeConnect-1.5.3-a491773b6d7779d0c5e573ef3005112f2469a47d
+          run-id: '48956484087'
+          name: FreeConnect-1.5.3-798bead6304117649a09af394c2118e06182bd7b
           path: dist/
       - name: Verify and attach the APK to the draft release
         run: |
