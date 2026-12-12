@@ -38,7 +38,8 @@ object StrategyOrder {
         last: Strategy?,
         imported: Strategy?,
         partial: Strategy? = null,
-        custom: Strategy? = null
+        custom: Strategy? = null,
+        youtube: Strategy? = null
     ): List<Strategy> {
         fun current(strategy: Strategy?) = strategy?.takeIf {
             when (it.preset) {
@@ -49,13 +50,14 @@ object StrategyOrder {
         }
         return listOfNotNull(
             current(last),
+            current(youtube),
             custom,
+            Strategy(AndroidPreset.ALT11),
+            Strategy(AndroidPreset.ALT13),
             Strategy(AndroidPreset.BYEDPI_YOUTUBE),
             Strategy(AndroidPreset.TPWS),
             current(partial),
-            Strategy(AndroidPreset.ALT13),
             Strategy(AndroidPreset.ALT12),
-            Strategy(AndroidPreset.ALT11),
             Strategy(AndroidPreset.EXP),
             Strategy(AndroidPreset.ALT_TCP),
             Strategy(AndroidPreset.ALT_TLS),
@@ -99,7 +101,7 @@ class Profiles(context: Context) {
         preferences.edit().apply {
             putString("byedpi_command", command)
             for ((key, value) in preferences.all) {
-                if ((key.startsWith("last_") || key.startsWith("partial_")) &&
+                if ((key.startsWith("last_") || key.startsWith("partial_") || key.startsWith("youtube_")) &&
                     value == AndroidPreset.BYEDPI_CUSTOM.name
                 ) {
                     remove(key)
@@ -128,15 +130,24 @@ class Profiles(context: Context) {
     fun lastPartiallySuccessful(network: NetworkKind, identity: String? = null): Strategy? =
         remembered("partial", network, identity)
 
+    fun lastYoutubeSuccessful(network: NetworkKind, identity: String? = null): Strategy? =
+        remembered("youtube", network, identity)
+
     fun rememberResult(
-        network: NetworkKind, identity: String?, strategy: Strategy, reachable: Int, verified: Boolean
+        network: NetworkKind, identity: String?, strategy: Strategy, reachable: Int,
+        verified: Boolean, youtubeVerified: Boolean
     ) {
         if (network == NetworkKind.OFFLINE || reachable == 0) return
         if (strategy.preset == AndroidPreset.BYEDPI_CUSTOM && strategy != custom()) return
         val prefix = if (verified) "last" else "partial"
         val key = key(prefix, network, identity)
-        preferences.edit().putString(key, strategy.preset.name)
-            .putInt("${key}_position", strategy.position).apply()
+        val editor = preferences.edit().putString(key, strategy.preset.name)
+            .putInt("${key}_position", strategy.position)
+        if (youtubeVerified) {
+            val youtubeKey = key("youtube", network, identity)
+            editor.putString(youtubeKey, strategy.preset.name).putInt("${youtubeKey}_position", strategy.position)
+        }
+        editor.apply()
     }
 
     private fun remembered(prefix: String, network: NetworkKind, identity: String?): Strategy? =

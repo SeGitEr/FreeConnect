@@ -7,14 +7,14 @@ import org.junit.Test
 
 class ProfilesTest {
     @Test
-    fun autoPrioritizesNativeByeDpiZapretAndRecentAltPresets() {
+    fun autoTriesBothNetworkDependentProfilesBeforeOtherDefaults() {
         assertEquals(
             listOf(
+                Strategy(AndroidPreset.ALT11),
+                Strategy(AndroidPreset.ALT13),
                 Strategy(AndroidPreset.BYEDPI_YOUTUBE),
                 Strategy(AndroidPreset.TPWS),
-                Strategy(AndroidPreset.ALT13),
                 Strategy(AndroidPreset.ALT12),
-                Strategy(AndroidPreset.ALT11),
                 Strategy(AndroidPreset.EXP),
                 Strategy(AndroidPreset.ALT_TCP),
                 Strategy(AndroidPreset.ALT_TLS)
@@ -29,11 +29,11 @@ class ProfilesTest {
         assertEquals(
             listOf(
                 known,
+                Strategy(AndroidPreset.ALT11),
+                Strategy(AndroidPreset.ALT13),
                 Strategy(AndroidPreset.BYEDPI_YOUTUBE),
                 Strategy(AndroidPreset.TPWS),
-                Strategy(AndroidPreset.ALT13),
                 Strategy(AndroidPreset.ALT12),
-                Strategy(AndroidPreset.ALT11),
                 Strategy(AndroidPreset.EXP),
                 Strategy(AndroidPreset.ALT_TCP),
                 Strategy(AndroidPreset.ALT_TLS)
@@ -52,23 +52,31 @@ class ProfilesTest {
     }
 
     @Test
-    fun recentPartialProfileIsTriedAfterAFullSuccessAndBeforeDefaults() {
+    fun aGenericPartialResultDoesNotDelayBothNetworkDependentProfiles() {
         val best = Strategy(AndroidPreset.ALT_TLS)
         val partial = Strategy(AndroidPreset.FAKE_TLS)
         assertEquals(
             listOf(
                 best,
+                Strategy(AndroidPreset.ALT11),
+                Strategy(AndroidPreset.ALT13),
                 Strategy(AndroidPreset.BYEDPI_YOUTUBE),
                 Strategy(AndroidPreset.TPWS),
                 partial,
-                Strategy(AndroidPreset.ALT13),
                 Strategy(AndroidPreset.ALT12),
-                Strategy(AndroidPreset.ALT11),
                 Strategy(AndroidPreset.EXP),
                 Strategy(AndroidPreset.ALT_TCP)
             ),
             StrategyOrder.candidates(best, null, partial).take(9)
         )
+    }
+
+    @Test
+    fun rememberedYoutubeProfileLeadsWithoutRemovingAnotherCandidate() {
+        val alt11 = Strategy(AndroidPreset.ALT11)
+        val alt13 = Strategy(AndroidPreset.ALT13)
+        assertEquals(listOf(alt11, alt13), StrategyOrder.candidates(null, null, youtube = alt11).take(2))
+        assertEquals(listOf(alt13, alt11), StrategyOrder.candidates(null, null, youtube = alt13).take(2))
     }
 
     @Test
