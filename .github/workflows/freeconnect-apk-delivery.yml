@@ -1,4 +1,4 @@
-name: Deliver verified FreeConnect 1.5.2 APK
+name: Deliver verified FreeConnect 1.5.3 APK
 
 on:
   push:
@@ -15,9 +15,10 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      RUN_ID: '48952028334'
-      APK_COMMIT: 8a7c0fbd97cc0aba78d08c12903fb8e2cf5949fc
+      RUN_ID: '48955693274'
+      APK_COMMIT: a491773b6d7779d0c5e573ef3005112f2469a47d
     steps:
+      - uses: actions/checkout@v4
       - name: Confirm the source commit and successful CI
         run: |
           for attempt in {1..48}; do
@@ -35,12 +36,15 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '48952028334'
-          name: FreeConnect-1.5.2-8a7c0fbd97cc0aba78d08c12903fb8e2cf5949fc
+          run-id: '48955693274'
+          name: FreeConnect-1.5.3-a491773b6d7779d0c5e573ef3005112f2469a47d
           path: dist/
       - name: Verify and attach the APK to the draft release
         run: |
           cd dist
           sha256sum --check SHA256SUMS
-          test "$(gh release view v1.5.2-test --json isDraft --jq .isDraft)" = true
-          gh release upload v1.5.2-test FreeConnect-1.5.2-debug.apk SHA256SUMS
+          cp ../freeconnect-network-check.sh .
+          sh -n freeconnect-network-check.sh
+          sha256sum freeconnect-network-check.sh >> SHA256SUMS
+          test "$(gh release view v1.5.3-test --json isDraft --jq .isDraft)" = true
+          gh release upload v1.5.3-test FreeConnect-1.5.3-debug.apk freeconnect-network-check.sh SHA256SUMS
